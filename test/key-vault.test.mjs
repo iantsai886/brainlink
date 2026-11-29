@@ -289,6 +289,94 @@ test('PR19 review fixes: unified Windows home (BRAINLINK_HOME unset), two-step b
   }
 });
 
+test('backup key create-once: concurrent createOrReadBackupRecoveryKey calls return the same key, and transient get() failure throws without overwriting', async () => {
+  clearKeyVaultCache();
+  const root = await tmp('backup-race');
+  const home = path.join(root, 'home');
+  const env = { BRAINLINK_HOME: home };
+
+  // (a) Concurrent createOrReadBackupRecoveryKey calls must return identical key (one created, one reused)
+  const store = new Map();
+  let setCount = 0;
+  const slowBackend = {
+    id: 'mock-slow',
+    label: 'Mock Slow Keyring',
+    encrypted: true,
+    async get(name) {
+      await new Promise((r) => setTimeout(r, 20));
+      return store.get(name) || '';
+    },
+    async set(name, val) {
+      setCount++;
+      await new Promise((r) => setTimeout(r, 40));
+      store.set(name, val);
+    },
+    async del(name) { store.delete(name); },
+  };
+
+  const [r1, r2] = await Promise.all([
+    createOrReadBackupRecoveryKey(env, { backend: slowBackend }),
+    createOrReadBackupRecoveryKey(env, { backend: slowBackend }),
+  ]);
+  assert.equal(r1.key, r2.key, 'Concurrent backup key creation must return the exact same key');
+  assert.equal([r1.created, r2.created].filter(Boolean).length, 1, 'Exactly one caller must report created: true');
+  assert.equal(setCount, 1, 'Backend set() must be called only once');
+
+  // (b) Transient get() failure on an existing key MUST throw and leave stored key untouched
+  clearKeyVaultCache();
+  const originalKey = r1.key;
+  let failOnce = true;
+  const flakyBackend = {
+    id: 'mock-slow',
+    label: 'Mock Flaky Keyring',
+    encrypted: true,
+    async get(name) {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error('Transient keychain lock');
+      }
+      return store.get(name) || '';
+    },
+    async set(name, val) { store.set(name, val); },
+    async del(name) { store.delete(name); },
+  };
+
+  await assert.rejects(() => createOrReadBackupRecoveryKey(env, { backend: flakyBackend }), /Transient keychain lock/);
+  assert.equal(store.get('backup'), originalKey, 'Stored backup key must remain untouched after transient get() error');
+
+  // (c) macOS security exit 44 = not found (''), any other exit/error throws; Linux secret-tool exit 1 (empty stderr) = not found (''), D-Bus error throws
+  const exitSpawn = (code, stderrText = '', spawnError = null) => () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdin = {
+      write() {},
+      end() {
+        queueMicrotask(() => {
+          if (spawnError) {
+            const e = new Error(spawnError);
+            e.code = spawnError;
+            child.emit('error', e);
+            return;
+          }
+          if (stderrText) child.stderr.emit('data', Buffer.from(stderrText));
+          child.emit('close', code);
+        });
+      },
+    };
+    child.kill = () => {};
+    return child;
+  };
+
+  assert.equal(await createMacKeychainBackend(exitSpawn(44)).get('backup'), '');
+  await assert.rejects(() => createMacKeychainBackend(exitSpawn(36, 'keychain locked')).get('backup'), /macOS Keychain lookup failed/);
+  await assert.rejects(() => createMacKeychainBackend(exitSpawn(-1, '', 'ENOENT')).get('backup'), /macOS Keychain lookup failed/);
+
+  assert.equal(await createLinuxLibsecretBackend(home, { spawnFn: exitSpawn(1, '') }).get('backup'), '');
+  await assert.rejects(() => createLinuxLibsecretBackend(home, { spawnFn: exitSpawn(1, 'Cannot autolaunch D-Bus') }).get('backup'), /Linux keyring lookup failed/);
+  await assert.rejects(() => createLinuxLibsecretBackend(home, { spawnFn: exitSpawn(2, '') }).get('backup'), /Linux keyring lookup failed/);
+});
+
 test('Windows DPAPI encrypts on disk (no plaintext in .dpapi) and fails closed with no plaintext fallback', { skip: process.platform !== 'win32' }, async () => {
   clearKeyVaultCache();
   const home = await tmp('win-dpapi');

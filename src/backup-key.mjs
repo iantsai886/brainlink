@@ -1,7 +1,8 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { lstat, readFile, unlink } from 'node:fs/promises';
+import { lstat, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import { createKeyVault, keyVaultHome } from './key-vault.mjs';
 
@@ -42,14 +43,11 @@ export function parseBackupKey(value) {
 export async function readBackupKey(env = process.env, opts = {}) {
   const os = opts.os || process.platform;
   const file = keyFile(env, os);
-  // Check OS-encrypted Key Vault first.
-  try {
-    const kv = createKeyVault(keyHome(env, os), opts);
-    const fromVault = await kv.get('backup');
-    if (fromVault) return parseBackupKey(fromVault);
-  } catch (error) {
-    if (!existsSync(file)) throw error;
-  }
+  // Check OS-encrypted Key Vault first. Never swallow a backend read failure — only fall
+  // through to legacy backup-key.bin when the vault genuinely reports "not found" ('').
+  const kv = createKeyVault(keyHome(env, os), opts);
+  const fromVault = await kv.get('backup', { bypassCache: Boolean(opts.bypassCache) });
+  if (fromVault) return parseBackupKey(fromVault);
   try {
     const stat = await lstat(file);
     if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('The local backup key file is not a regular file.');
@@ -60,6 +58,26 @@ export async function readBackupKey(env = process.env, opts = {}) {
     if (error.code === 'ENOENT') return null;
     throw error;
   }
+}
+
+async function withBackupKeyLock(vaultDir, fn) {
+  const lockDir = path.join(vaultDir, 'keys');
+  await mkdir(lockDir, { recursive: true });
+  const lockPath = path.join(lockDir, 'backup.lock');
+  let acquired = false;
+  for (let attempt = 0; attempt < 200; attempt++) {
+    try {
+      await writeFile(lockPath, `${process.pid}\n`, { flag: 'wx', mode: 0o600 });
+      acquired = true;
+      break;
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      await delay(25);
+    }
+  }
+  if (!acquired) throw new Error('Timed out waiting for backup key lock.');
+  try { return await fn(); }
+  finally { await unlink(lockPath).catch(() => {}); }
 }
 
 export async function previewLegacyBackupKey(env = process.env, opts = {}) {
@@ -95,14 +113,21 @@ export async function migrateBackupKeyToVault(env = process.env, opts = {}) {
 }
 
 export async function createOrReadBackupRecoveryKey(env = process.env, opts = {}) {
+  const os = opts.os || process.platform;
   const existing = await readBackupKey(env, opts);
   if (existing) return { key: existing.toString('base64url'), created: false };
-  const os = opts.os || process.platform;
-  const key = randomBytes(KEY_BYTES);
-  const recoveryText = key.toString('base64url');
-  const kv = createKeyVault(keyHome(env, os), opts);
-  await kv.set('backup', recoveryText, { label: 'Backup Recovery Key' });
-  return { key: recoveryText, created: true };
+  const vaultDir = keyHome(env, os);
+  return withBackupKeyLock(vaultDir, async () => {
+    // Re-read inside the exclusive lock (bypassing cache) so concurrent callers never overwrite
+    // a newly created backup key and always return the winner.
+    const winner = await readBackupKey(env, { ...opts, bypassCache: true });
+    if (winner) return { key: winner.toString('base64url'), created: false };
+    const key = randomBytes(KEY_BYTES);
+    const recoveryText = key.toString('base64url');
+    const kv = createKeyVault(vaultDir, opts);
+    await kv.set('backup', recoveryText, { label: 'Backup Recovery Key' });
+    return { key: recoveryText, created: true };
+  });
 }
 
 export async function requireBackupKey(env = process.env) {

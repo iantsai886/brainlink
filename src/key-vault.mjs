@@ -70,11 +70,11 @@ function runWithStdin(spawnFn, cmd, args, stdinText = '', timeoutMs = 15_000) {
     }, timeoutMs);
     child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
     child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
-    child.on('error', () => {
+    child.on('error', (err) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      resolve({ ok: false, code: -1, stdout, stderr: '' });
+      resolve({ ok: false, code: -1, spawnError: err?.code || 'SPAWN_ERROR', stdout, stderr: '' });
     });
     child.on('close', (code) => {
       if (done) return;
@@ -163,7 +163,11 @@ export function createMacKeychainBackend(spawnFn = spawn) {
     encrypted: true,
     async get(name) {
       const r = await runWithStdin(spawnFn, 'security', ['find-generic-password', '-s', KEY_VAULT_SERVICE, '-a', name, '-w']);
-      return r.ok ? r.stdout.replace(/\r?\n$/, '') : '';
+      if (r.ok) return r.stdout.replace(/\r?\n$/, '');
+      // Exit code 44 is errSecItemNotFound on macOS `security`. Any other failure (locked
+      // keychain, timeout, spawn error) MUST throw rather than masquerading as "no key".
+      if (r.code === 44) return '';
+      throw new Error('macOS Keychain lookup failed.');
     },
     async set(name, secret) {
       if (/[\r\n\0]/.test(secret)) throw new Error('Key value cannot contain newlines or null bytes.');
@@ -187,11 +191,17 @@ export function createLinuxLibsecretBackend(homeDir, { allowFileFallback = false
     encrypted: true,
     async get(name) {
       const r = await runWithStdin(spawnFn, 'secret-tool', ['lookup', 'service', KEY_VAULT_SERVICE, 'account', name]);
-      if (r.ok && r.stdout) return r.stdout.replace(/\r?\n$/, '');
-      if (allowFileFallback && existsSync(file0600Path(homeDir, name))) {
-        return (await readFile(file0600Path(homeDir, name), 'utf8')).trim();
+      if (r.ok) return r.stdout.replace(/\r?\n$/, '');
+      // secret-tool exits 1 with empty stderr when no matching secret exists.
+      const notFound = r.code === 1 && !r.stderr.trim();
+      const missingBinary = r.spawnError === 'ENOENT';
+      if (notFound || (missingBinary && allowFileFallback)) {
+        if (allowFileFallback && existsSync(file0600Path(homeDir, name))) {
+          return (await readFile(file0600Path(homeDir, name), 'utf8')).trim();
+        }
+        return '';
       }
-      return '';
+      throw new Error('Linux keyring lookup failed.');
     },
     async set(name, secret) {
       const r = await runWithStdin(spawnFn, 'secret-tool', ['store', '--label', `BrainLink (${name})`, 'service', KEY_VAULT_SERVICE, 'account', name], secret);
@@ -212,9 +222,12 @@ export function createLinuxLibsecretBackend(homeDir, { allowFileFallback = false
   };
 }
 
-export function defaultKeyBackend(homeDir, { os = process.platform, allowLinuxFileFallback = true, spawnFn = spawn } = {}) {
-  if (os === 'win32') return createWindowsDpapiBackend(homeDir, spawnFn);
-  if (os === 'darwin') return createMacKeychainBackend(spawnFn);
+// Always select the OS backend from the real host platform (process.platform) unless explicitly
+// overridden via `backendOs`, so tests simulating `os: 'win32'` on Linux/macOS never try to spawn
+// `powershell.exe`.
+export function defaultKeyBackend(homeDir, { backendOs = process.platform, allowLinuxFileFallback = true, spawnFn = spawn } = {}) {
+  if (backendOs === 'win32') return createWindowsDpapiBackend(homeDir, spawnFn);
+  if (backendOs === 'darwin') return createMacKeychainBackend(spawnFn);
   return createLinuxLibsecretBackend(homeDir, { allowFileFallback: allowLinuxFileFallback, spawnFn });
 }
 
