@@ -12,6 +12,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { appHome } from './app-home.mjs';
+import { createKeyVault, keyVaultHome } from './key-vault.mjs';
 
 export function detectOllamaBinary(os = process.platform, env = process.env) {
   const candidates = os === 'win32'
@@ -99,22 +100,35 @@ export function embedKeyPath(homeDir) {
   return path.join(homeDir, 'embed-api-key');
 }
 
-export async function readEmbedApiKey(homeDir) {
+export async function readEmbedApiKey(homeDir, opts = {}) {
   if (!homeDir) return '';
-  try { return (await readFile(embedKeyPath(homeDir), 'utf8')).trim(); }
-  catch { return ''; }
+  const vaultDir = opts.vaultHome || homeDir;
+  const kv = createKeyVault(vaultDir, opts);
+  for (const legacyFile of new Set([embedKeyPath(homeDir), embedKeyPath(vaultDir)])) {
+    if (existsSync(legacyFile)) {
+      await kv.migrateLegacyPlainFile(legacyFile, 'embed', { label: 'Embedding Provider API Key' });
+    }
+  }
+  const fromVault = await kv.get('embed');
+  return fromVault ? fromVault.trim() : '';
 }
 
-export async function saveEmbedApiKey(homeDir, apiKey) {
+export async function saveEmbedApiKey(homeDir, apiKey, opts = {}) {
   if (!homeDir) throw new Error('homeDir is required to save embed API key');
-  const file = embedKeyPath(homeDir);
+  const vaultDir = opts.vaultHome || homeDir;
   const clean = String(apiKey || '').trim();
+  const kv = createKeyVault(vaultDir, opts);
   if (!clean) {
-    try { await unlink(file); } catch {}
+    await kv.remove('embed').catch(() => {});
+    for (const legacyFile of new Set([embedKeyPath(homeDir), embedKeyPath(vaultDir)])) {
+      try { await unlink(legacyFile); } catch {}
+    }
     return false;
   }
-  await mkdir(homeDir, { recursive: true });
-  await writeFile(file, clean + '\n', { mode: 0o600, encoding: 'utf8' });
+  await kv.set('embed', clean, { label: 'Embedding Provider API Key' });
+  for (const legacyFile of new Set([embedKeyPath(homeDir), embedKeyPath(vaultDir)])) {
+    try { await unlink(legacyFile); } catch {}
+  }
   return true;
 }
 
@@ -183,7 +197,8 @@ export async function detectEmbedder(cfg = {}, env = process.env) {
       };
     }
     const homeDir = appHome(env);
-    const savedKey = await readEmbedApiKey(homeDir);
+    const vaultDir = keyVaultHome(env);
+    const savedKey = await readEmbedApiKey(homeDir, { vaultHome: vaultDir });
     const apiKey = String(env.BRAINLINK_EMBED_API_KEY || (provider === 'openai' ? env.OPENAI_API_KEY : '') || savedKey || '').trim();
 
     if (provider === 'openai' && !apiKey) {

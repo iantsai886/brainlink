@@ -1,15 +1,16 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
-import { lstat, link, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { existsSync } from 'node:fs';
+import { lstat, mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
-import { appHome } from './config.mjs';
+import { createKeyVault, keyVaultHome } from './key-vault.mjs';
 
 const KEY_BYTES = 32;
 const WINDOWS_SHARED_SIDS = ['*S-1-1-0', '*S-1-5-11', '*S-1-5-32-545']; // Everyone, Authenticated Users, BUILTIN\Users
-const keyFile = (env = process.env) => path.join(env.BRAINLINK_HOME || (process.platform === 'win32'
-  ? path.join(env.LOCALAPPDATA || path.join(homedir(), 'AppData', 'Local'), 'BrainLink')
-  : appHome(env)), 'backup-key.bin');
+const keyHome = (env = process.env, os = process.platform) => keyVaultHome(env, os);
+export const backupKeyFilePath = (env = process.env, os = process.platform) => path.join(keyHome(env, os), 'backup-key.bin');
+const keyFile = backupKeyFilePath;
 
 function secureWindowsKeyFile(file, env) {
   if (process.platform !== 'win32') return;
@@ -39,13 +40,19 @@ export function parseBackupKey(value) {
   return key;
 }
 
-export async function readBackupKey(env = process.env) {
-  const file = keyFile(env);
+export async function readBackupKey(env = process.env, opts = {}) {
+  const os = opts.os || process.platform;
+  const file = keyFile(env, os);
+  // Check OS-encrypted Key Vault first. Never swallow a backend read failure — only fall
+  // through to legacy backup-key.bin when the vault genuinely reports "not found" ('').
+  const kv = createKeyVault(keyHome(env, os), opts);
+  const fromVault = await kv.get('backup', { bypassCache: Boolean(opts.bypassCache) });
+  if (fromVault) return parseBackupKey(fromVault);
   try {
     const stat = await lstat(file);
     if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('The local backup key file is not a regular file.');
     secureWindowsKeyFile(file, env);
-    if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) throw new Error('The local backup key file is accessible to other users; restrict its permissions before backing up.');
+    if (os !== 'win32' && (stat.mode & 0o077) !== 0) throw new Error('The local backup key file is accessible to other users; restrict its permissions before backing up.');
     return parseBackupKey(await readFile(file));
   } catch (error) {
     if (error.code === 'ENOENT') return null;
@@ -53,25 +60,88 @@ export async function readBackupKey(env = process.env) {
   }
 }
 
-export async function createOrReadBackupRecoveryKey(env = process.env) {
-  const existing = await readBackupKey(env);
-  if (existing) return { key: existing.toString('base64url'), created: false };
-  const file = keyFile(env);
-  await mkdir(path.dirname(file), { recursive: true });
-  const key = randomBytes(KEY_BYTES);
-  const temp = `${file}.${randomBytes(8).toString('hex')}.tmp`;
-  try {
-    await writeFile(temp, key, { flag: 'wx', mode: 0o600 });
-    secureWindowsKeyFile(temp, env);
-    try { await link(temp, file); }
-    catch (error) {
+const STALE_LOCK_MS = 60_000;
+
+async function withBackupKeyLock(vaultDir, fn) {
+  const lockDir = path.join(vaultDir, 'keys');
+  await mkdir(lockDir, { recursive: true });
+  const lockPath = path.join(lockDir, 'backup.lock');
+  let acquired = false;
+  for (let attempt = 0; attempt < 200; attempt++) {
+    try {
+      await writeFile(lockPath, `${process.pid}\n`, { flag: 'wx', mode: 0o600 });
+      acquired = true;
+      break;
+    } catch (error) {
       if (error.code !== 'EEXIST') throw error;
-      const winner = await readBackupKey(env);
-      if (!winner) throw error;
-      return { key: winner.toString('base64url'), created: false };
+      try {
+        const info = await stat(lockPath);
+        if (Date.now() - info.mtimeMs > STALE_LOCK_MS) {
+          await unlink(lockPath).catch(() => {});
+          continue;
+        }
+      } catch {}
+      await delay(25);
     }
-    return { key: key.toString('base64url'), created: true };
-  } finally { await unlink(temp).catch(() => {}); }
+  }
+  if (!acquired) throw new Error('Timed out waiting for backup key lock.');
+  try { return await fn(); }
+  finally { await unlink(lockPath).catch(() => {}); }
+}
+
+export async function previewLegacyBackupKey(env = process.env, opts = {}) {
+  const os = opts.os || process.platform;
+  const file = keyFile(env, os);
+  if (!existsSync(file)) return { exists: false };
+  const stat = await lstat(file);
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('The local backup key file is not a regular file.');
+  const rawBuf = parseBackupKey(await readFile(file));
+  return {
+    exists: true,
+    recovery_key: rawBuf.toString('base64url'),
+    warning: 'Save this 43-character recovery key somewhere safe before migrating. The OS-encrypted copy cannot be decrypted after a Windows profile reset or on another PC.',
+  };
+}
+
+export async function migrateBackupKeyToVault(env = process.env, opts = {}) {
+  const os = opts.os || process.platform;
+  const file = keyFile(env, os);
+  if (!existsSync(file)) return { migrated: false };
+  const stat = await lstat(file);
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('The local backup key file is not a regular file.');
+  const rawBuf = parseBackupKey(await readFile(file));
+  const recoveryText = rawBuf.toString('base64url');
+  const kv = createKeyVault(keyHome(env, os), opts);
+  const record = await kv.set('backup', recoveryText, { label: 'Backup Recovery Key', migrated_from_plain: true });
+  const verify = await kv.get('backup', { bypassCache: true });
+  if (verify !== recoveryText || !parseBackupKey(verify).equals(rawBuf)) {
+    throw new Error('Encrypted backup key verification failed; backup-key.bin preserved.');
+  }
+  await unlink(file);
+  return { migrated: true, record };
+}
+
+export async function createOrReadBackupRecoveryKey(env = process.env, opts = {}) {
+  const os = opts.os || process.platform;
+  const existing = await readBackupKey(env, opts);
+  if (existing) return { key: existing.toString('base64url'), created: false };
+  const vaultDir = keyHome(env, os);
+  return withBackupKeyLock(vaultDir, async () => {
+    // Re-read inside the exclusive lock (bypassing cache) so concurrent callers never overwrite
+    // a newly created backup key and always return the winner.
+    const winner = await readBackupKey(env, { ...opts, bypassCache: true });
+    if (winner) return { key: winner.toString('base64url'), created: false };
+    const kv = createKeyVault(vaultDir, opts);
+    // If index.json already records a backup key but the OS backend returned not-found, refuse
+    // to silently generate a new key (which would orphan existing encrypted backups).
+    if ((await kv.list()).some((k) => k.name === 'backup')) {
+      throw new Error('Backup key is missing — restore it with your 43-character recovery key.');
+    }
+    const key = randomBytes(KEY_BYTES);
+    const recoveryText = key.toString('base64url');
+    await kv.set('backup', recoveryText, { label: 'Backup Recovery Key' });
+    return { key: recoveryText, created: true };
+  });
 }
 
 export async function requireBackupKey(env = process.env) {

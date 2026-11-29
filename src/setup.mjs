@@ -81,6 +81,7 @@ import { createHandoffRoutes } from './setup/routes/handoffs.mjs';
 import { createMcpRoutes } from './setup/routes/mcp.mjs';
 import { createRsiRoutes } from './setup/routes/rsi.mjs';
 import { createAdvancedRoutes } from './setup/routes/advanced.mjs';
+import { createKeyRoutes } from './setup/routes/keys.mjs';
 
 const GRAPH_NOTE_MUTATIONS = new Set([
   '/api/graph3d/note/save',
@@ -2677,6 +2678,7 @@ export async function startSetup(opts = {}) {
       return { ok: true, draft: { summary: draft.summary, model: draft.model, generated_at: draft.generated_at, source: draft.source }, session: { id: session.id } };
     },
     ...createFindRoutes({ file, env, os, openUrl: opts.openUrl || null, ollamaRunner: opts.ollamaRunner || null, normalize, loadConfig, saveConfig, localContext, searchWithVerdict, createReplayMisses, semanticStatus, plainText, readNote, loadVault, resolveNoteWikilinks }),
+    ...createKeyRoutes({ env, os, keyVaultBackend: opts.keyVaultBackend || null }),
   };
 
   const server = createServer(async (req, res) => {
@@ -2762,7 +2764,7 @@ export async function startSetup(opts = {}) {
     const want = Buffer.from(token);
     if (given.length !== want.length || !timingSafeEqual(given, want)) { json(res, 401, { error: 'Setup session expired. Reopen BrainLink.' }); return; }
     let body = {};
-    if (req.method === 'POST') {
+    if (req.method === 'POST' || req.method === 'DELETE') {
       let raw = '';
       for await (const c of req) { raw += c; if (raw.length > 1e5) { res.writeHead(413).end(); return; } }
       try { body = raw ? JSON.parse(raw) : {}; } catch { json(res, 400, { error: 'Bad JSON' }); return; }

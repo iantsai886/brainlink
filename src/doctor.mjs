@@ -6,11 +6,14 @@
 //   - declined   (declined ⏸)   explicitly opted out by user, persisted locally, never nagged
 //   - UNMEASURED / MISSING       check not run or telemetry unavailable (never fake green)
 import { mkdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
 import { appHome, configPath, loadConfig } from './config.mjs';
 import { detect } from './connectors.mjs';
 import { semanticStatus, createContext } from './core.mjs';
+import { createKeyVault, keyVaultHome } from './key-vault.mjs';
+import { embedKeyPath } from './embed.mjs';
 import { nowTaipeiIso } from './rsi-gate.mjs';
 
 export const DOCTOR_STATES = Object.freeze(['live', 'broken', 'declined', 'UNMEASURED', 'MISSING']);
@@ -167,6 +170,33 @@ export async function runDoctor({
     }
   } else {
     add('semantic', 'declined', '');
+  }
+
+  // 3b. Local Key Vault encryption status (never exposes raw secrets)
+  if (!prefs.declined['key_vault']) {
+    try {
+      const homeDir = appHome(env);
+      const vaultDir = keyVaultHome(env);
+      const kv = createKeyVault(vaultDir);
+      const legacyPlain = existsSync(embedKeyPath(homeDir)) || existsSync(embedKeyPath(vaultDir));
+      const stored = await kv.list();
+      const unencryptedKeys = stored.filter((k) => !k.encrypted);
+      const migratedEmbed = stored.find((k) => k.name === 'embed' && k.migrated_from_plain_at);
+      if (legacyPlain) {
+        add('key_vault', 'broken', 'Legacy plain-text embed-api-key file found on disk.', 'Open BrainLink Setup → System → Local Keys (or re-save RAG settings) to migrate and delete the plain file.');
+      } else if (unencryptedKeys.length > 0) {
+        add('key_vault', 'broken', `${unencryptedKeys.length} key(s) stored without OS encryption (${unencryptedKeys.map((k) => k.name).join(', ')}).`, 'Enable an OS keyring (Windows DPAPI, macOS Keychain, or Linux libsecret) and re-save.');
+      } else if (kv.encrypted) {
+        const rotateNote = migratedEmbed ? ' Note: embed key was migrated from a plain file — rotate it at your provider and re-save.' : '';
+        add('key_vault', 'live', `Local Key Vault ready (${kv.backendLabel}; ${stored.length} key(s) stored).${rotateNote}`);
+      } else {
+        add('key_vault', 'UNMEASURED', `Local Key Vault backend (${kv.backendLabel}) is not OS-encrypted.`);
+      }
+    } catch (err) {
+      add('key_vault', 'UNMEASURED', `Local Key Vault probe error: ${err.message}`);
+    }
+  } else {
+    add('key_vault', 'declined', '');
   }
 
   // 4. Optional --reconcile checks (MCP drift + git staleness)
