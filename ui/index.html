@@ -413,6 +413,32 @@ main #ready, main #ask-panel, main #brain-panel, main #sessions-panel, main #s-c
       <div class="row"><button type="submit" data-i18n="reranker.save">Save</button><button type="button" id="reranker-test" data-i18n="reranker.test">Test local connection</button><span id="reranker-status" class="muted" role="status" aria-live="polite"></span></div>
     </form>
   </section>
+  <section id="s-keys">
+    <h2>Local Key Vault</h2>
+    <p class="hint">Store optional API keys encrypted by your operating system (Windows DPAPI / macOS Keychain / Linux keyring). Keys are never saved in config.json, never written to Markdown vaults, and never revealed to AI agents.</p>
+    <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
+      <span id="keys-backend-pill" class="pill">Checking…</span>
+      <button type="button" class="link" id="keys-refresh">Refresh</button>
+    </div>
+    <div id="keys-list" class="cards" style="margin-bottom:12px"></div>
+    <form id="keys-form" style="display:grid;gap:8px;padding-top:10px;border-top:1px solid var(--line)">
+      <div class="grid2">
+        <label>Key slot name
+          <input id="key-name" class="mono" list="key-name-presets" placeholder="embed-api-key" required>
+          <datalist id="key-name-presets">
+            <option value="embed-api-key">Embedding Provider API Key</option>
+            <option value="reranker-api-key">Reranker API Key</option>
+          </datalist>
+        </label>
+        <label>Label (optional)<input id="key-label" placeholder="e.g. OpenAI Embeddings"></label>
+      </div>
+      <label>Secret value (encrypted on save, never displayed again)<input id="key-value" type="password" autocomplete="off" placeholder="Paste API key" required></label>
+      <div class="row" style="justify-content:space-between;align-items:center">
+        <span id="keys-msg" class="muted" style="font-size:13px" role="status" aria-live="polite"></span>
+        <button type="submit" class="primary" id="keys-save">Save encrypted key</button>
+      </div>
+    </form>
+  </section>
   <section id="s-vault">
     <h2><span class="step" id="n1">1</span> <span data-i18n="vault.step1Title"></span></h2>
     <p class="hint" data-i18n="vault.hint"></p>
@@ -959,7 +985,7 @@ async function ensureLocale(saved) {
 // Five top-level destinations. Every section belongs to exactly one group; choosing a group
 // shows only its sections, so the page is no longer one long scroll. Groups apply only while
 // the main navigation is visible, so onboarding screens are never filtered.
-const NAV_GROUPS = {"home":["ready","handoffs-panel"],"find":["ask-panel","brain-panel"],"review":["proposal-review-panel","memory-review-panel","decision-reviews-panel","conflicts-panel","tidy-panel","sessions-panel","s-ingestion"],"access":["s-connect","s-mcp-profile","s-vault","s-agents","agents-panel","twin-profiles-panel","s-test"],"system":["s-backup","s-sync","s-background","s-brief","s-updates","s-reranker","s-share","rsi-panel","help-panel"]};
+const NAV_GROUPS = {"home":["ready","handoffs-panel"],"find":["ask-panel","brain-panel"],"review":["proposal-review-panel","memory-review-panel","decision-reviews-panel","conflicts-panel","tidy-panel","sessions-panel","s-ingestion"],"access":["s-connect","s-mcp-profile","s-vault","s-agents","agents-panel","twin-profiles-panel","s-test"],"system":["s-backup","s-sync","s-background","s-brief","s-updates","s-reranker","s-keys","s-share","rsi-panel","help-panel"]};
 const ADVANCED_PANEL_IDS = ["handoffs-panel","brain-panel","s-agents","agents-panel","twin-profiles-panel","s-test",...NAV_GROUPS.review,...NAV_GROUPS.system];
 const navGroupOf = (id) => Object.keys(NAV_GROUPS).find((group) => NAV_GROUPS[group].includes(id)) || null;
 for (const [group, ids] of Object.entries(NAV_GROUPS)) for (const id of ids) $(id)?.setAttribute('data-nav-group', group);
@@ -2219,6 +2245,51 @@ if ($('ask-rag-toggle')) $('ask-rag-toggle').onclick = () => {
   if (el) { el.hidden = !el.hidden; syncRagFormFields(); }
 };
 if ($('rag-provider')) $('rag-provider').onchange = syncRagFormFields;
+async function loadKeys() {
+  const pill = $('keys-backend-pill');
+  const listEl = $('keys-list');
+  if (!pill || !listEl) return;
+  try {
+    const r = await api('GET', '/api/keys');
+    pill.className = r.encrypted ? 'pill on' : 'pill';
+    pill.textContent = r.encrypted ? `${r.backend_label} · Encrypted` : `${r.backend_label} · Unencrypted`;
+    const items = Array.isArray(r.keys) ? r.keys : [];
+    listEl.innerHTML = items.length
+      ? items.map((k) => `<div class="card"><div class="row" style="justify-content:space-between;align-items:center"><div><b>${esc(k.label || k.name)}</b> <span class="mono muted">${esc(k.name)}</span>${k.last4 ? ` · <span class="mono">••••${esc(k.last4)}</span>` : ''}</div><button type="button" class="link" data-remove-key="${esc(k.name)}">Remove</button></div><div class="muted" style="font-size:12px">${k.encrypted ? 'OS-encrypted' : 'Unencrypted file'} · ${esc(k.backend)}${k.rotated_at ? ` · Updated ${esc(k.rotated_at.slice(0, 10))}` : ''}</div></div>`).join('')
+      : '<p class="muted" style="font-size:13px;margin:0">No keys stored yet.</p>';
+  } catch (err) {
+    pill.className = 'pill';
+    pill.textContent = 'Unavailable';
+    listEl.innerHTML = `<p class="muted" style="font-size:13px;margin:0">${esc(err.message)}</p>`;
+  }
+}
+if ($('keys-refresh')) $('keys-refresh').onclick = () => loadKeys();
+if ($('keys-form')) $('keys-form').onsubmit = (event) => {
+  event.preventDefault();
+  act(async () => {
+    const name = $('key-name').value.trim();
+    const label = $('key-label').value.trim();
+    const value = $('key-value').value.trim();
+    if (!name || !value) return;
+    await api('POST', '/api/keys', { name, label, value });
+    $('key-value').value = '';
+    if ($('keys-msg')) $('keys-msg').textContent = `Saved encrypted key "${name}".`;
+    await loadKeys();
+    refreshRagStatus().catch(() => {});
+  });
+};
+if ($('keys-list')) $('keys-list').addEventListener('click', (event) => {
+  const btn = event.target.closest('[data-remove-key]');
+  if (!btn) return;
+  const name = btn.dataset.removeKey;
+  act(async () => {
+    if (!await confirmInPage(`Remove stored key "${name}" from the Local Key Vault?`)) return;
+    await api('DELETE', '/api/keys', { name });
+    if ($('keys-msg')) $('keys-msg').textContent = `Removed "${name}".`;
+    await loadKeys();
+    refreshRagStatus().catch(() => {});
+  });
+});
 if ($('rag-save')) $('rag-save').onclick = () => act(async () => {
   const provider = $('rag-provider').value;
   const rawUrl = $('rag-url').value.trim();
@@ -2661,7 +2732,7 @@ async function load() {
   if (hasVault && !onboardingSync) loadWeeklyBenchmark().catch(e => { $('rsi-weekly-status').textContent = e.message; });
   if (hasVault && !onboardingSync) loadDiscovery().catch(e => { $('rsi-discovery-status').textContent = e.message; });
   if (hasVault && !onboardingSync) loadObservations().catch(e => { $('rsi-observe-status').textContent = e.message; });
-  if (hasVault && !guidedFirstRun) refreshRagStatus().catch(() => {});
+  if (hasVault && !guidedFirstRun) { refreshRagStatus().catch(() => {}); loadKeys().catch(() => {}); }
   if (guidedFirstRun) {
     for (const id of ['ready','brain-panel','memory-review-panel','proposal-review-panel','decision-reviews-panel','conflicts-panel','tidy-panel','twin-profiles-panel','ask-panel','sessions-panel','handoffs-panel','rsi-panel','sync-onboarding']) $(id).hidden = true;
   }

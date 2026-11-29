@@ -12,6 +12,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { appHome } from './app-home.mjs';
+import { createKeyVault } from './key-vault.mjs';
 
 export function detectOllamaBinary(os = process.platform, env = process.env) {
   const candidates = os === 'win32'
@@ -99,22 +100,33 @@ export function embedKeyPath(homeDir) {
   return path.join(homeDir, 'embed-api-key');
 }
 
-export async function readEmbedApiKey(homeDir) {
+export async function readEmbedApiKey(homeDir, opts = {}) {
   if (!homeDir) return '';
+  try {
+    const kv = createKeyVault(homeDir, opts);
+    const legacyFile = embedKeyPath(homeDir);
+    if (existsSync(legacyFile)) {
+      await kv.migrateLegacyPlainFile(legacyFile, 'embed-api-key', { label: 'Embedding Provider API Key' }).catch(() => {});
+    }
+    const fromVault = await kv.get('embed-api-key');
+    if (fromVault) return fromVault.trim();
+  } catch {}
   try { return (await readFile(embedKeyPath(homeDir), 'utf8')).trim(); }
   catch { return ''; }
 }
 
-export async function saveEmbedApiKey(homeDir, apiKey) {
+export async function saveEmbedApiKey(homeDir, apiKey, opts = {}) {
   if (!homeDir) throw new Error('homeDir is required to save embed API key');
-  const file = embedKeyPath(homeDir);
+  const legacyFile = embedKeyPath(homeDir);
   const clean = String(apiKey || '').trim();
+  const kv = createKeyVault(homeDir, opts);
   if (!clean) {
-    try { await unlink(file); } catch {}
+    await kv.remove('embed-api-key').catch(() => {});
+    try { await unlink(legacyFile); } catch {}
     return false;
   }
-  await mkdir(homeDir, { recursive: true });
-  await writeFile(file, clean + '\n', { mode: 0o600, encoding: 'utf8' });
+  await kv.set('embed-api-key', clean, { label: 'Embedding Provider API Key' });
+  try { await unlink(legacyFile); } catch {}
   return true;
 }
 
