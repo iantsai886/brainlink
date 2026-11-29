@@ -415,20 +415,23 @@ main #ready, main #ask-panel, main #brain-panel, main #sessions-panel, main #s-c
   </section>
   <section id="s-keys">
     <h2>Local Key Vault</h2>
-    <p class="hint">Store optional API keys encrypted by your operating system (Windows DPAPI / macOS Keychain / Linux keyring). Keys are never saved in config.json, never written to Markdown vaults, and never revealed to AI agents.</p>
+    <p class="hint">Stores BrainLink keys (embed, reranker, backup) encrypted by your OS (Windows DPAPI / macOS Keychain / Linux keyring). BrainLink never prints raw keys in HTTP, MCP, CLI, config.json, or Markdown vaults. Note: OS encryption protects keys at rest from other users and copied files, not from other processes running as your same OS user (including AI agents with shell access).</p>
     <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:10px">
       <span id="keys-backend-pill" class="pill">Checking…</span>
-      <button type="button" class="link" id="keys-refresh">Refresh</button>
+      <div class="row" style="gap:8px;align-items:center">
+        <button type="button" class="link" id="keys-migrate-backup" hidden>Migrate backup-key.bin</button>
+        <button type="button" class="link" id="keys-refresh">Refresh</button>
+      </div>
     </div>
+    <div id="keys-rotate-notice" class="notice" hidden style="margin-bottom:10px"></div>
     <div id="keys-list" class="cards" style="margin-bottom:12px"></div>
     <form id="keys-form" style="display:grid;gap:8px;padding-top:10px;border-top:1px solid var(--line)">
       <div class="grid2">
-        <label>Key slot name
-          <input id="key-name" class="mono" list="key-name-presets" placeholder="embed-api-key" required>
-          <datalist id="key-name-presets">
-            <option value="embed-api-key">Embedding Provider API Key</option>
-            <option value="reranker-api-key">Reranker API Key</option>
-          </datalist>
+        <label>Key slot
+          <select id="key-name">
+            <option value="embed">embed — Embedding Provider API Key</option>
+            <option value="reranker">reranker — Local Reranker API Key</option>
+          </select>
         </label>
         <label>Label (optional)<input id="key-label" placeholder="e.g. OpenAI Embeddings"></label>
       </div>
@@ -2254,8 +2257,21 @@ async function loadKeys() {
     pill.className = r.encrypted ? 'pill on' : 'pill';
     pill.textContent = r.encrypted ? `${r.backend_label} · Encrypted` : `${r.backend_label} · Unencrypted`;
     const items = Array.isArray(r.keys) ? r.keys : [];
+    const migrateBtn = $('keys-migrate-backup');
+    if (migrateBtn) migrateBtn.hidden = !r.legacy_backup_file;
+    const rotNotice = $('keys-rotate-notice');
+    const migratedEmbed = items.find((k) => k.name === 'embed' && k.migrated_from_plain_at);
+    if (rotNotice) {
+      if (migratedEmbed) {
+        rotNotice.hidden = false;
+        rotNotice.textContent = 'Your embed API key was migrated from a plain-text file and the old file was deleted. Rotate this key at your provider and save the new key below.';
+      } else {
+        rotNotice.hidden = true;
+        rotNotice.textContent = '';
+      }
+    }
     listEl.innerHTML = items.length
-      ? items.map((k) => `<div class="card"><div class="row" style="justify-content:space-between;align-items:center"><div><b>${esc(k.label || k.name)}</b> <span class="mono muted">${esc(k.name)}</span>${k.last4 ? ` · <span class="mono">••••${esc(k.last4)}</span>` : ''}</div><button type="button" class="link" data-remove-key="${esc(k.name)}">Remove</button></div><div class="muted" style="font-size:12px">${k.encrypted ? 'OS-encrypted' : 'Unencrypted file'} · ${esc(k.backend)}${k.rotated_at ? ` · Updated ${esc(k.rotated_at.slice(0, 10))}` : ''}</div></div>`).join('')
+      ? items.map((k) => `<div class="card"><div class="row" style="justify-content:space-between;align-items:center"><div><b>${esc(k.label || k.name)}</b> <span class="mono muted">${esc(k.name)}</span>${k.last4 ? ` · <span class="mono">••••${esc(k.last4)}</span>` : ''}</div>${k.name === 'backup' ? '<span class="muted" style="font-size:12px">Managed by Backup</span>' : `<button type="button" class="link" data-remove-key="${esc(k.name)}">Remove</button>`}</div><div class="muted" style="font-size:12px">${k.encrypted ? 'OS-encrypted' : 'Unencrypted file'} · ${esc(k.backend)}${k.rotated_at ? ` · Updated ${esc(k.rotated_at.slice(0, 10))}` : ''}</div></div>`).join('')
       : '<p class="muted" style="font-size:13px;margin:0">No keys stored yet.</p>';
   } catch (err) {
     pill.className = 'pill';
@@ -2264,6 +2280,11 @@ async function loadKeys() {
   }
 }
 if ($('keys-refresh')) $('keys-refresh').onclick = () => loadKeys();
+if ($('keys-migrate-backup')) $('keys-migrate-backup').onclick = () => act(async () => {
+  const res = await api('POST', '/api/keys/migrate-backup', {});
+  if ($('keys-msg')) $('keys-msg').textContent = res.migrated ? 'Migrated backup-key.bin into the encrypted Local Key Vault and deleted the plain file.' : 'No legacy backup-key.bin found.';
+  await loadKeys();
+});
 if ($('keys-form')) $('keys-form').onsubmit = (event) => {
   event.preventDefault();
   act(async () => {

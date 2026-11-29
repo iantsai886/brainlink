@@ -1,15 +1,19 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { lstat, link, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { appHome } from './config.mjs';
+import { createKeyVault } from './key-vault.mjs';
 
 const KEY_BYTES = 32;
 const WINDOWS_SHARED_SIDS = ['*S-1-1-0', '*S-1-5-11', '*S-1-5-32-545']; // Everyone, Authenticated Users, BUILTIN\Users
-const keyFile = (env = process.env) => path.join(env.BRAINLINK_HOME || (process.platform === 'win32'
+const keyHome = (env = process.env) => env.BRAINLINK_HOME || (process.platform === 'win32'
   ? path.join(env.LOCALAPPDATA || path.join(homedir(), 'AppData', 'Local'), 'BrainLink')
-  : appHome(env)), 'backup-key.bin');
+  : appHome(env));
+export const backupKeyFilePath = (env = process.env) => path.join(keyHome(env), 'backup-key.bin');
+const keyFile = backupKeyFilePath;
 
 function secureWindowsKeyFile(file, env) {
   if (process.platform !== 'win32') return;
@@ -39,8 +43,16 @@ export function parseBackupKey(value) {
   return key;
 }
 
-export async function readBackupKey(env = process.env) {
+export async function readBackupKey(env = process.env, opts = {}) {
   const file = keyFile(env);
+  // Check OS-encrypted Key Vault first when the backup key has been migrated.
+  try {
+    const kv = createKeyVault(keyHome(env), opts);
+    const fromVault = await kv.get('backup');
+    if (fromVault) return parseBackupKey(fromVault);
+  } catch (error) {
+    if (!existsSync(file)) throw error;
+  }
   try {
     const stat = await lstat(file);
     if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('The local backup key file is not a regular file.');
@@ -51,6 +63,23 @@ export async function readBackupKey(env = process.env) {
     if (error.code === 'ENOENT') return null;
     throw error;
   }
+}
+
+export async function migrateBackupKeyToVault(env = process.env, opts = {}) {
+  const file = keyFile(env);
+  if (!existsSync(file)) return { migrated: false };
+  const stat = await lstat(file);
+  if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('The local backup key file is not a regular file.');
+  const rawBuf = parseBackupKey(await readFile(file));
+  const recoveryText = rawBuf.toString('base64url');
+  const kv = createKeyVault(keyHome(env), opts);
+  const record = await kv.set('backup', recoveryText, { label: 'Backup Recovery Key', migrated_from_plain: true });
+  const verify = await kv.get('backup', { bypassCache: true });
+  if (verify !== recoveryText || !parseBackupKey(verify).equals(rawBuf)) {
+    throw new Error('Encrypted backup key verification failed; backup-key.bin preserved.');
+  }
+  await unlink(file);
+  return { migrated: true, record };
 }
 
 export async function createOrReadBackupRecoveryKey(env = process.env) {

@@ -1,10 +1,15 @@
 // Local Key Vault: OS-native encrypted secret storage with zero external dependencies.
-// - Windows: DPAPI (ProtectedData.Protect / Unprotect with DataProtectionScope.CurrentUser)
-//            with secrets passed exclusively over stdin (never CLI args).
-// - macOS:   Keychain (`security` CLI under service `ai.brainlink.keys`).
-// - Linux:   libsecret (`secret-tool` under service `ai.brainlink.keys`), with honest
-//            status reporting if no keyring daemon is available.
-// Raw secret values are NEVER written to config.json, Markdown vaults, logs, or HTTP responses.
+//
+// Threat model (honest scope):
+// - Windows DPAPI (CurrentUser), macOS Keychain, and Linux libsecret protect stored secrets at
+//   rest against other OS users and copied disk files.
+// - They do NOT stop malicious processes running as the same OS user (including AI agents with
+//   shell access).
+// - "Zero raw-key exposure" applies specifically to BrainLink's own outputs (HTTP responses,
+//   MCP tools, CLI output, config.json, Markdown vaults, and logs).
+// - Secrets are passed to OS helpers exclusively over stdin — never via CLI argv or env vars.
+// - On Windows, the vault fails closed with no plaintext fallback.
+// - Decrypted values are cached in memory per slot and invalidated on set/remove.
 
 import { readFile, writeFile, mkdir, rename, unlink } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
@@ -13,26 +18,33 @@ import { randomBytes } from 'node:crypto';
 import path from 'node:path';
 
 export const KEY_VAULT_SERVICE = 'ai.brainlink.keys';
-const KEY_NAME_RE = /^[a-z0-9][a-z0-9_-]{1,47}$/;
+export const KEY_SLOTS = Object.freeze(['embed', 'reranker', 'backup']);
+const KEY_SLOT_SET = new Set(KEY_SLOTS);
+
+const memoryCache = new Map();
+
+export function clearKeyVaultCache() {
+  memoryCache.clear();
+}
 
 export function validKeyName(name) {
-  return typeof name === 'string' && KEY_NAME_RE.test(name.trim());
+  return typeof name === 'string' && KEY_SLOT_SET.has(name.trim().toLowerCase());
 }
 
 export function normalizeKeyName(name) {
   const clean = String(name || '').trim().toLowerCase();
-  if (!KEY_NAME_RE.test(clean)) {
-    throw new Error('Key name must be 2–48 lowercase letters, digits, hyphens, or underscores.');
+  if (!KEY_SLOT_SET.has(clean)) {
+    throw new Error(`Unsupported key slot "${clean}". Allowed slots: ${KEY_SLOTS.join(', ')}.`);
   }
   return clean;
 }
 
-function runWithStdin(cmd, args, stdinText = '', timeoutMs = 15_000) {
+function runWithStdin(spawnFn, cmd, args, stdinText = '', timeoutMs = 15_000) {
   return new Promise((resolve) => {
     let stdout = '';
     let stderr = '';
     let done = false;
-    const child = spawn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
+    const child = spawnFn(cmd, args, { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     const timer = setTimeout(() => {
       if (done) return;
       done = true;
@@ -95,7 +107,7 @@ const PS_UNPROTECT = [
   '[Console]::Out.Write([System.Text.Encoding]::UTF8.GetString($bytes))',
 ].join('; ');
 
-function createWindowsDpapiBackend(homeDir) {
+export function createWindowsDpapiBackend(homeDir, spawnFn = spawn) {
   return {
     id: 'windows-dpapi',
     label: 'Windows DPAPI (CurrentUser)',
@@ -105,12 +117,12 @@ function createWindowsDpapiBackend(homeDir) {
       if (!existsSync(f)) return '';
       const b64 = (await readFile(f, 'utf8')).trim();
       if (!b64) return '';
-      const r = await runWithStdin('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', PS_UNPROTECT], b64);
+      const r = await runWithStdin(spawnFn, 'powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', PS_UNPROTECT], b64);
       if (!r.ok) throw new Error(`Windows DPAPI decrypt failed: ${r.stderr.trim() || 'unknown error'}`);
       return r.stdout;
     },
     async set(name, secret) {
-      const r = await runWithStdin('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', PS_PROTECT], secret);
+      const r = await runWithStdin(spawnFn, 'powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', PS_PROTECT], secret);
       if (!r.ok || !r.stdout.trim()) {
         throw new Error(`Windows DPAPI encrypt failed: ${r.stderr.trim() || 'unknown error'}`);
       }
@@ -122,35 +134,36 @@ function createWindowsDpapiBackend(homeDir) {
   };
 }
 
-function createMacKeychainBackend() {
+export function createMacKeychainBackend(spawnFn = spawn) {
   return {
     id: 'macos-keychain',
     label: 'macOS Keychain',
     encrypted: true,
     async get(name) {
-      const r = await runWithStdin('security', ['find-generic-password', '-s', KEY_VAULT_SERVICE, '-a', name, '-w']);
+      const r = await runWithStdin(spawnFn, 'security', ['find-generic-password', '-s', KEY_VAULT_SERVICE, '-a', name, '-w']);
       return r.ok ? r.stdout.replace(/\r?\n$/, '') : '';
     },
     async set(name, secret) {
       if (/[\r\n\0]/.test(secret)) throw new Error('Key value cannot contain newlines or null bytes.');
       const escaped = secret.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      // Pass secret via `security -i` stdin so it never appears in argv or process lists (`ps`).
       const cmd = `add-generic-password -U -s "${KEY_VAULT_SERVICE}" -a "${name}" -w "${escaped}"\n`;
-      const r = await runWithStdin('security', ['-i'], cmd);
+      const r = await runWithStdin(spawnFn, 'security', ['-i'], cmd);
       if (!r.ok) throw new Error(`macOS Keychain store failed: ${r.stderr.trim() || 'unknown error'}`);
     },
     async del(name) {
-      await runWithStdin('security', ['delete-generic-password', '-s', KEY_VAULT_SERVICE, '-a', name]);
+      await runWithStdin(spawnFn, 'security', ['delete-generic-password', '-s', KEY_VAULT_SERVICE, '-a', name]);
     },
   };
 }
 
-function createLinuxLibsecretBackend(homeDir, { allowFileFallback = false } = {}) {
+export function createLinuxLibsecretBackend(homeDir, { allowFileFallback = false, spawnFn = spawn } = {}) {
   return {
     id: 'linux-libsecret',
     label: 'Linux Keyring (libsecret)',
     encrypted: true,
     async get(name) {
-      const r = await runWithStdin('secret-tool', ['lookup', 'service', KEY_VAULT_SERVICE, 'account', name]);
+      const r = await runWithStdin(spawnFn, 'secret-tool', ['lookup', 'service', KEY_VAULT_SERVICE, 'account', name]);
       if (r.ok && r.stdout) return r.stdout.replace(/\r?\n$/, '');
       if (allowFileFallback && existsSync(file0600Path(homeDir, name))) {
         return (await readFile(file0600Path(homeDir, name), 'utf8')).trim();
@@ -158,7 +171,7 @@ function createLinuxLibsecretBackend(homeDir, { allowFileFallback = false } = {}
       return '';
     },
     async set(name, secret) {
-      const r = await runWithStdin('secret-tool', ['store', '--label', `BrainLink (${name})`, 'service', KEY_VAULT_SERVICE, 'account', name], secret);
+      const r = await runWithStdin(spawnFn, 'secret-tool', ['store', '--label', `BrainLink (${name})`, 'service', KEY_VAULT_SERVICE, 'account', name], secret);
       if (r.ok) {
         try { await unlink(file0600Path(homeDir, name)); } catch {}
         return;
@@ -170,21 +183,22 @@ function createLinuxLibsecretBackend(homeDir, { allowFileFallback = false } = {}
       throw new Error(`Linux keyring unavailable: ${r.stderr.trim() || 'secret-tool failed'}`);
     },
     async del(name) {
-      await runWithStdin('secret-tool', ['clear', 'service', KEY_VAULT_SERVICE, 'account', name]);
+      await runWithStdin(spawnFn, 'secret-tool', ['clear', 'service', KEY_VAULT_SERVICE, 'account', name]);
       try { await unlink(file0600Path(homeDir, name)); } catch {}
     },
   };
 }
 
-export function defaultKeyBackend(homeDir, { os = process.platform, allowLinuxFileFallback = true } = {}) {
-  if (os === 'win32') return createWindowsDpapiBackend(homeDir);
-  if (os === 'darwin') return createMacKeychainBackend();
-  return createLinuxLibsecretBackend(homeDir, { allowFileFallback: allowLinuxFileFallback });
+export function defaultKeyBackend(homeDir, { os = process.platform, allowLinuxFileFallback = true, spawnFn = spawn } = {}) {
+  if (os === 'win32') return createWindowsDpapiBackend(homeDir, spawnFn);
+  if (os === 'darwin') return createMacKeychainBackend(spawnFn);
+  return createLinuxLibsecretBackend(homeDir, { allowFileFallback: allowLinuxFileFallback, spawnFn });
 }
 
 export function createKeyVault(homeDir, opts = {}) {
   if (!homeDir) throw new Error('homeDir is required for KeyVault');
   const backend = opts.backend || defaultKeyBackend(homeDir, opts);
+  const cacheKey = (name) => `${path.resolve(homeDir)}\0${backend.id}\0${name}`;
 
   async function readIndex() {
     try {
@@ -208,12 +222,19 @@ export function createKeyVault(homeDir, opts = {}) {
 
     async list() {
       const idx = await readIndex();
-      return Object.values(idx.keys).sort((a, b) => a.name.localeCompare(b.name));
+      return Object.values(idx.keys)
+        .filter((k) => KEY_SLOT_SET.has(k?.name))
+        .sort((a, b) => a.name.localeCompare(b.name));
     },
 
-    async get(rawName) {
+    async get(rawName, { bypassCache = false } = {}) {
       const name = normalizeKeyName(rawName);
-      return await backend.get(name);
+      const ck = cacheKey(name);
+      if (!bypassCache && memoryCache.has(ck)) return memoryCache.get(ck);
+      const val = await backend.get(name);
+      if (val) memoryCache.set(ck, val);
+      else memoryCache.delete(ck);
+      return val;
     },
 
     async set(rawName, rawValue, meta = {}) {
@@ -226,9 +247,6 @@ export function createKeyVault(homeDir, opts = {}) {
       const now = new Date().toISOString();
       const idx = await readIndex();
       const prev = idx.keys[name];
-      const allowedProfiles = Array.isArray(meta.allowed_profiles)
-        ? [...new Set(meta.allowed_profiles.map((p) => String(p || '').trim()).filter(Boolean))]
-        : (prev?.allowed_profiles || []);
       const record = {
         name,
         label: String(meta.label || prev?.label || name).trim().slice(0, 80),
@@ -236,17 +254,19 @@ export function createKeyVault(homeDir, opts = {}) {
         encrypted: actualEncrypted,
         last4: value.length >= 8 ? value.slice(-4) : '',
         provider_host: String(meta.provider_host ?? prev?.provider_host ?? '').trim().slice(0, 120),
-        allowed_profiles: allowedProfiles,
         created_at: prev?.created_at || now,
         rotated_at: now,
+        ...(meta.migrated_from_plain ? { migrated_from_plain_at: now } : {}),
       };
       idx.keys[name] = record;
       await writeIndex(idx);
+      memoryCache.set(cacheKey(name), value);
       return record;
     },
 
     async remove(rawName) {
       const name = normalizeKeyName(rawName);
+      memoryCache.delete(cacheKey(name));
       await backend.del(name);
       const idx = await readIndex();
       const existed = Boolean(idx.keys[name]);
@@ -255,16 +275,17 @@ export function createKeyVault(homeDir, opts = {}) {
       return { ok: true, deleted: name, existed };
     },
 
-    async migrateLegacyPlainFile(legacyPath, slotName = 'embed-api-key', meta = {}) {
+    async migrateLegacyPlainFile(legacyPath, slotName = 'embed', meta = {}) {
+      const slot = normalizeKeyName(slotName);
       if (!legacyPath || !existsSync(legacyPath)) return { migrated: false };
       const plain = (await readFile(legacyPath, 'utf8')).trim();
       if (!plain) {
         try { await unlink(legacyPath); } catch {}
         return { migrated: false, removedEmpty: true };
       }
-      const record = await this.set(slotName, plain, meta);
-      // Verify encrypted read-back matches before deleting the legacy plain file.
-      const verify = await this.get(slotName);
+      const record = await this.set(slot, plain, { ...meta, migrated_from_plain: true });
+      // Verify encrypted read-back from disk/OS store (bypassing memory cache) before deleting the plain file.
+      const verify = await this.get(slot, { bypassCache: true });
       if (verify !== plain) {
         throw new Error('Encrypted key verification failed; legacy plain file preserved.');
       }

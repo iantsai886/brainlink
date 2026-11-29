@@ -180,12 +180,14 @@ export async function runDoctor({
       const legacyPlain = existsSync(embedKeyPath(homeDir));
       const stored = await kv.list();
       const unencryptedKeys = stored.filter((k) => !k.encrypted);
+      const migratedEmbed = stored.find((k) => k.name === 'embed' && k.migrated_from_plain_at);
       if (legacyPlain) {
-        add('key_vault', 'broken', 'Legacy plain-text embed-api-key file found on disk.', 'Open BrainLink Setup → System → Local Keys (or re-save RAG settings) to migrate into the OS-encrypted vault.');
+        add('key_vault', 'broken', 'Legacy plain-text embed-api-key file found on disk.', 'Open BrainLink Setup → System → Local Keys (or re-save RAG settings) to migrate and delete the plain file.');
       } else if (unencryptedKeys.length > 0) {
         add('key_vault', 'broken', `${unencryptedKeys.length} key(s) stored without OS encryption (${unencryptedKeys.map((k) => k.name).join(', ')}).`, 'Enable an OS keyring (Windows DPAPI, macOS Keychain, or Linux libsecret) and re-save.');
       } else if (kv.encrypted) {
-        add('key_vault', 'live', `Local Key Vault ready (${kv.backendLabel}; ${stored.length} key(s) stored).`);
+        const rotateNote = migratedEmbed ? ' Note: embed key was migrated from a plain file — rotate it at your provider and re-save.' : '';
+        add('key_vault', 'live', `Local Key Vault ready (${kv.backendLabel}; ${stored.length} key(s) stored).${rotateNote}`);
       } else {
         add('key_vault', 'UNMEASURED', `Local Key Vault backend (${kv.backendLabel}) is not OS-encrypted.`);
       }

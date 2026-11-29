@@ -102,17 +102,13 @@ export function embedKeyPath(homeDir) {
 
 export async function readEmbedApiKey(homeDir, opts = {}) {
   if (!homeDir) return '';
-  try {
-    const kv = createKeyVault(homeDir, opts);
-    const legacyFile = embedKeyPath(homeDir);
-    if (existsSync(legacyFile)) {
-      await kv.migrateLegacyPlainFile(legacyFile, 'embed-api-key', { label: 'Embedding Provider API Key' }).catch(() => {});
-    }
-    const fromVault = await kv.get('embed-api-key');
-    if (fromVault) return fromVault.trim();
-  } catch {}
-  try { return (await readFile(embedKeyPath(homeDir), 'utf8')).trim(); }
-  catch { return ''; }
+  const kv = createKeyVault(homeDir, opts);
+  const legacyFile = embedKeyPath(homeDir);
+  if (existsSync(legacyFile)) {
+    await kv.migrateLegacyPlainFile(legacyFile, 'embed', { label: 'Embedding Provider API Key' });
+  }
+  const fromVault = await kv.get('embed');
+  return fromVault ? fromVault.trim() : '';
 }
 
 export async function saveEmbedApiKey(homeDir, apiKey, opts = {}) {
@@ -121,11 +117,11 @@ export async function saveEmbedApiKey(homeDir, apiKey, opts = {}) {
   const clean = String(apiKey || '').trim();
   const kv = createKeyVault(homeDir, opts);
   if (!clean) {
-    await kv.remove('embed-api-key').catch(() => {});
+    await kv.remove('embed').catch(() => {});
     try { await unlink(legacyFile); } catch {}
     return false;
   }
-  await kv.set('embed-api-key', clean, { label: 'Embedding Provider API Key' });
+  await kv.set('embed', clean, { label: 'Embedding Provider API Key' });
   try { await unlink(legacyFile); } catch {}
   return true;
 }

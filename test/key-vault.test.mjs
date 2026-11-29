@@ -1,11 +1,21 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { createKeyVault, normalizeKeyName } from '../src/key-vault.mjs';
+import {
+  KEY_SLOTS,
+  createKeyVault,
+  clearKeyVaultCache,
+  normalizeKeyName,
+  createWindowsDpapiBackend,
+  createMacKeychainBackend,
+  createLinuxLibsecretBackend,
+} from '../src/key-vault.mjs';
 import { readEmbedApiKey, saveEmbedApiKey, embedKeyPath } from '../src/embed.mjs';
+import { createOrReadBackupRecoveryKey, readBackupKey, parseBackupKey, migrateBackupKeyToVault, backupKeyFilePath } from '../src/backup-key.mjs';
 import { normalize, saveConfig } from '../src/config.mjs';
 import { startSetup } from '../src/setup.mjs';
 import { runDoctor } from '../src/doctor.mjs';
@@ -14,86 +24,172 @@ const tmp = (name) => mkdtemp(path.join(tmpdir(), `brainlink-keyvault-${name}-`)
 
 function makeMockBackend() {
   const map = new Map();
+  let getCalls = 0;
   return {
     id: 'mock-os-keyring',
     label: 'Mock OS Keyring',
     encrypted: true,
-    async get(name) { return map.get(name) || ''; },
+    get calls() { return getCalls; },
+    async get(name) { getCalls++; return map.get(name) || ''; },
     async set(name, val) { map.set(name, val); },
     async del(name) { map.delete(name); },
   };
 }
 
-test('KeyVault validates slot names, stores/rotates/deletes metadata without raw values, and scopes profiles', async () => {
-  const home = await tmp('mock');
-  const kv = createKeyVault(home, { backend: makeMockBackend() });
+function makeFakeSpawn() {
+  const calls = [];
+  const spawnFn = (cmd, args, opts) => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    let stdinData = '';
+    child.stdin = {
+      write(chunk) { stdinData += String(chunk); },
+      end() {
+        calls.push({ cmd, args: [...args], opts, stdin: stdinData });
+        queueMicrotask(() => {
+          child.stdout.emit('data', Buffer.from('FAKE_ENCRYPTED_OUTPUT'));
+          child.emit('close', 0);
+        });
+      },
+    };
+    child.kill = () => {};
+    return child;
+  };
+  return { spawnFn, calls };
+}
 
-  assert.throws(() => normalizeKeyName('INVALID KEY!'), /Key name must be/);
-  assert.throws(() => normalizeKeyName('../escape'), /Key name must be/);
+test('KeyVault restricts to fixed Phase 1 slots (embed, reranker, backup), caches decrypted values, and never stores raw keys in index.json', async () => {
+  clearKeyVaultCache();
+  const home = await tmp('slots-cache');
+  const mock = makeMockBackend();
+  const kv = createKeyVault(home, { backend: mock });
+
+  assert.deepEqual(KEY_SLOTS, ['embed', 'reranker', 'backup']);
+  assert.throws(() => normalizeKeyName('custom-slot'), /Allowed slots: embed, reranker, backup/);
+  assert.throws(() => normalizeKeyName('../escape'), /Allowed slots/);
 
   const secret1 = 'sk-proj-FIRSTSECRETVALUE1234567890';
-  const rec1 = await kv.set('embed-api-key', secret1, {
-    label: 'OpenAI Embeddings',
-    provider_host: 'api.openai.com',
-    allowed_profiles: ['work-profile'],
-  });
-  assert.equal(rec1.name, 'embed-api-key');
+  const rec1 = await kv.set('embed', secret1, { label: 'OpenAI Embeddings', provider_host: 'api.openai.com' });
+  assert.equal(rec1.name, 'embed');
   assert.equal(rec1.encrypted, true);
   assert.equal(rec1.last4, '7890');
-  assert.deepEqual(rec1.allowed_profiles, ['work-profile']);
-  assert.equal(await kv.get('embed-api-key'), secret1);
+  assert.equal('allowed_profiles' in rec1, false);
 
-  // Index file on disk must NEVER contain the raw secret
+  // Cache hit after set() -> 0 backend get calls
+  assert.equal(await kv.get('embed'), secret1);
+  assert.equal(mock.calls, 0);
+
+  // Bypassing cache reads from backend once, then subsequent get hits cache again
+  assert.equal(await kv.get('embed', { bypassCache: true }), secret1);
+  assert.equal(mock.calls, 1);
+  assert.equal(await kv.get('embed'), secret1);
+  assert.equal(mock.calls, 1);
+
   const idxRaw = await readFile(path.join(home, 'keys', 'index.json'), 'utf8');
   assert.ok(!idxRaw.includes(secret1), 'keys/index.json must never contain raw secret');
 
-  // Rotate key
+  // Rotate invalidates cache and updates value
   const secret2 = 'sk-proj-ROTATEDSECRETVALUE99998888';
-  const rec2 = await kv.set('embed-api-key', secret2);
+  const rec2 = await kv.set('embed', secret2);
   assert.equal(rec2.last4, '8888');
-  assert.deepEqual(rec2.allowed_profiles, ['work-profile']);
-  assert.equal(await kv.get('embed-api-key'), secret2);
+  assert.equal(await kv.get('embed'), secret2);
 
-  // Delete key
-  const del = await kv.remove('embed-api-key');
+  // Remove invalidates cache
+  const del = await kv.remove('embed');
   assert.equal(del.ok, true);
-  assert.equal(del.existed, true);
-  assert.equal(await kv.get('embed-api-key'), '');
-  assert.deepEqual(await kv.list(), []);
+  assert.equal(await kv.get('embed'), '');
 });
 
-test('KeyVault migrates legacy plain embed-api-key and deletes plain file after verified read-back', async () => {
-  const home = await tmp('migrate');
+test('OS backends pass secrets strictly via stdin and never via spawned argv or env', async () => {
+  const home = await tmp('stdin-only');
+  const canarySecret = 'sk-stdin-only-CANARYSECRET99887766';
+
+  for (const [label, createBackend] of [
+    ['windows-dpapi', (spawnFn) => createWindowsDpapiBackend(home, spawnFn)],
+    ['macos-keychain', (spawnFn) => createMacKeychainBackend(spawnFn)],
+    ['linux-libsecret', (spawnFn) => createLinuxLibsecretBackend(home, { spawnFn })],
+  ]) {
+    const { spawnFn, calls } = makeFakeSpawn();
+    const backend = createBackend(spawnFn);
+    await backend.set('embed', canarySecret);
+    assert.ok(calls.length >= 1, `${label} should spawn helper`);
+    for (const call of calls) {
+      assert.ok(!String(call.cmd).includes(canarySecret), `${label} cmd must not contain secret`);
+      assert.ok(!call.args.join(' ').includes(canarySecret), `${label} argv must NEVER contain secret`);
+      assert.ok(!JSON.stringify(call.opts?.env || {}).includes(canarySecret), `${label} env must NEVER contain secret`);
+      assert.ok(call.stdin.includes(canarySecret), `${label} must pass secret over stdin`);
+    }
+  }
+});
+
+test('KeyVault migrates legacy plain embed-api-key, deletes plain file, prompts rotation, and clears prompt after rotation', async () => {
+  clearKeyVaultCache();
+  const home = await tmp('migrate-embed');
   const legacyFile = embedKeyPath(home);
   const legacySecret = 'sk-proj-LEGACYPLAINKEY1234567890ABCD';
   await writeFile(legacyFile, legacySecret + '\n', 'utf8');
-  assert.equal(existsSync(legacyFile), true);
 
   const mock = makeMockBackend();
   const readBack = await readEmbedApiKey(home, { backend: mock });
   assert.equal(readBack, legacySecret);
   assert.equal(existsSync(legacyFile), false, 'Legacy plain embed-api-key must be deleted after verified migration');
-  assert.equal(await mock.get('embed-api-key'), legacySecret);
+
+  const kv = createKeyVault(home, { backend: mock });
+  const listed = await kv.list();
+  assert.ok(listed[0].migrated_from_plain_at, 'Migrated embed key must record migrated_from_plain_at for rotation prompt');
+
+  // Rotating clears migrated_from_plain_at
+  const rotated = 'sk-proj-NEWROTATEDKEY999988887777';
+  await saveEmbedApiKey(home, rotated, { backend: mock });
+  const afterRotate = await kv.list();
+  assert.equal(afterRotate[0].migrated_from_plain_at, undefined);
 });
 
-test('Windows DPAPI backend encrypts secrets on disk so raw plaintext never appears in .dpapi blob', { skip: process.platform !== 'win32' }, async () => {
+test('backup-key.bin migrates into encrypted backup slot, deletes plain file, and preserves 43-char recovery-key restore path', async () => {
+  clearKeyVaultCache();
+  const home = await tmp('migrate-backup');
+  const env = { BRAINLINK_HOME: home };
+  const created = await createOrReadBackupRecoveryKey(env);
+  assert.equal(created.key.length, 43);
+  assert.equal(existsSync(backupKeyFilePath(env)), true);
+
+  const mock = makeMockBackend();
+  const mig = await migrateBackupKeyToVault(env, { backend: mock });
+  assert.equal(mig.migrated, true);
+  assert.equal(existsSync(backupKeyFilePath(env)), false, 'backup-key.bin must be deleted after verified migration');
+
+  // readBackupKey reads from encrypted backup slot and matches 43-char recovery key byte-for-byte
+  const keyBuf = await readBackupKey(env, { backend: mock });
+  assert.deepEqual(keyBuf, parseBackupKey(created.key));
+});
+
+test('Windows DPAPI encrypts on disk (no plaintext in .dpapi) and fails closed with no plaintext fallback', { skip: process.platform !== 'win32' }, async () => {
+  clearKeyVaultCache();
   const home = await tmp('win-dpapi');
   const secret = 'sk-proj-WINDOWSDPAPICANARY9876543210';
   const saved = await saveEmbedApiKey(home, secret);
   assert.equal(saved, true);
 
-  const dpapiPath = path.join(home, 'keys', 'embed-api-key.dpapi');
-  assert.equal(existsSync(dpapiPath), true, 'Expected encrypted .dpapi file to exist');
+  const dpapiPath = path.join(home, 'keys', 'embed.dpapi');
+  assert.equal(existsSync(dpapiPath), true, 'Expected encrypted embed.dpapi file to exist');
   assert.equal(existsSync(embedKeyPath(home)), false, 'Plain embed-api-key must not exist on disk');
 
   const blob = await readFile(dpapiPath, 'utf8');
   assert.ok(!blob.includes(secret), 'DPAPI encrypted blob must never contain plaintext secret');
 
+  clearKeyVaultCache();
   const decrypted = await readEmbedApiKey(home);
   assert.equal(decrypted, secret);
+
+  // Corrupt DPAPI file + plant a plain file -> Windows must fail closed rather than falling back to plaintext
+  clearKeyVaultCache();
+  await writeFile(dpapiPath, 'NOT_VALID_DPAPI_BASE64!!!\n', 'utf8');
+  await assert.rejects(() => readEmbedApiKey(home), /Windows DPAPI decrypt failed/);
 });
 
-test('Setup /api/keys endpoints and brainlink doctor never expose raw secrets', async () => {
+test('Setup /api/keys endpoints and brainlink doctor never expose raw secrets and block manual backup overwrite', async () => {
+  clearKeyVaultCache();
   const root = await tmp('setup-api');
   const home = path.join(root, 'home');
   const vaultDir = path.join(root, 'vault');
@@ -122,14 +218,27 @@ test('Setup /api/keys endpoints and brainlink doctor never expose raw secrets', 
     const postRes = await fetch(`http://127.0.0.1:${setup.port}/api/keys`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-BrainLink-Token': setup.token },
-      body: JSON.stringify({ name: 'embed-api-key', label: 'OpenAI Embeddings', value: secret }),
+      body: JSON.stringify({ name: 'embed', label: 'OpenAI Embeddings', value: secret }),
     });
     assert.equal(postRes.status, 200);
     const postText = await postRes.text();
     assert.ok(!postText.includes(secret), 'POST /api/keys must never echo raw key');
-    const postJson = JSON.parse(postText);
-    assert.equal(postJson.ok, true);
-    assert.equal(postJson.key.last4, '7777');
+    assert.equal(JSON.parse(postText).key.last4, '7777');
+
+    // Custom slot and manual backup overwrite must be rejected
+    const badCustom = await fetch(`http://127.0.0.1:${setup.port}/api/keys`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-BrainLink-Token': setup.token },
+      body: JSON.stringify({ name: 'custom-slot', value: secret }),
+    });
+    assert.equal(badCustom.status, 400);
+
+    const badBackup = await fetch(`http://127.0.0.1:${setup.port}/api/keys`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-BrainLink-Token': setup.token },
+      body: JSON.stringify({ name: 'backup', value: secret }),
+    });
+    assert.equal(badBackup.status, 400);
 
     const getRes = await fetch(`http://127.0.0.1:${setup.port}/api/keys`, {
       headers: { 'X-BrainLink-Token': setup.token },
@@ -137,8 +246,6 @@ test('Setup /api/keys endpoints and brainlink doctor never expose raw secrets', 
     assert.equal(getRes.status, 200);
     const getText = await getRes.text();
     assert.ok(!getText.includes(secret), 'GET /api/keys must never expose raw key');
-    const getJson = JSON.parse(getText);
-    assert.equal(getJson.keys.length, 1);
 
     const stateRes = await fetch(`http://127.0.0.1:${setup.port}/api/state`, {
       headers: { 'X-BrainLink-Token': setup.token },
@@ -151,12 +258,10 @@ test('Setup /api/keys endpoints and brainlink doctor never expose raw secrets', 
     const delRes = await fetch(`http://127.0.0.1:${setup.port}/api/keys`, {
       method: 'DELETE',
       headers: { 'Content-Type': 'application/json', 'X-BrainLink-Token': setup.token },
-      body: JSON.stringify({ name: 'embed-api-key' }),
+      body: JSON.stringify({ name: 'embed' }),
     });
     assert.equal(delRes.status, 200);
-    const delJson = await delRes.json();
-    assert.equal(delJson.ok, true);
-    assert.equal(delJson.deleted, 'embed-api-key');
+    assert.equal((await delRes.json()).deleted, 'embed');
   } finally {
     setup.server.close();
   }

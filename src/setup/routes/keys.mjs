@@ -1,10 +1,13 @@
-// Local Setup routes for the OS-encrypted Local Key Vault.
+// Local Setup routes for the OS-encrypted Local Key Vault (Phase 1 slots: embed, reranker, backup).
 // Returns non-secret metadata ONLY — never echoes raw key values.
-import { createKeyVault } from '../../key-vault.mjs';
+import { existsSync } from 'node:fs';
+import { createKeyVault, KEY_SLOTS } from '../../key-vault.mjs';
+import { backupKeyFilePath, migrateBackupKeyToVault } from '../../backup-key.mjs';
 import { appHome } from '../../app-home.mjs';
 
 export function createKeyRoutes({ env, os = process.platform, keyVaultBackend = null }) {
-  const vault = () => createKeyVault(appHome(env), { os, ...(keyVaultBackend ? { backend: keyVaultBackend } : {}) });
+  const kvOpts = { os, ...(keyVaultBackend ? { backend: keyVaultBackend } : {}) };
+  const vault = () => createKeyVault(appHome(env), kvOpts);
 
   return {
     'GET /api/keys': async () => {
@@ -14,15 +17,20 @@ export function createKeyRoutes({ env, os = process.platform, keyVaultBackend = 
         backend: kv.backendId,
         backend_label: kv.backendLabel,
         encrypted: kv.encrypted,
+        slots: KEY_SLOTS,
+        legacy_backup_file: existsSync(backupKeyFilePath(env)),
         keys,
       };
     },
     'POST /api/keys': async (b) => {
+      const name = String(b?.name || '').trim().toLowerCase();
+      if (name === 'backup') {
+        throw new Error('The backup key slot is managed by BrainLink Backup (or migrate backup-key.bin).');
+      }
       const kv = vault();
-      const record = await kv.set(b?.name, b?.value, {
+      const record = await kv.set(name, b?.value, {
         label: b?.label,
         provider_host: b?.provider_host,
-        allowed_profiles: Array.isArray(b?.allowed_profiles) ? b.allowed_profiles : [],
       });
       return {
         ok: true,
@@ -32,9 +40,17 @@ export function createKeyRoutes({ env, os = process.platform, keyVaultBackend = 
         key: record,
       };
     },
+    'POST /api/keys/migrate-backup': async () => {
+      const res = await migrateBackupKeyToVault(env, kvOpts);
+      return { ok: true, ...res };
+    },
     'DELETE /api/keys': async (b) => {
+      const name = String(b?.name || '').trim().toLowerCase();
+      if (name === 'backup') {
+        throw new Error('Cannot delete the active backup recovery key from Local Keys.');
+      }
       const kv = vault();
-      return kv.remove(b?.name);
+      return kv.remove(name);
     },
   };
 }
