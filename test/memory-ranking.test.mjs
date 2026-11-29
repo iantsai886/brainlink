@@ -47,6 +47,8 @@ test('memory-ranking detects deterministic query intent in English and Chinese',
   assert.equal(detectQueryMemoryIntent('What pending handoff tasks are open?'), 'working');
   assert.equal(detectQueryMemoryIntent('目前的待辦交接下一步'), 'working');
   assert.equal(detectQueryMemoryIntent('What is our pricing architecture decision?'), 'semantic');
+  assert.equal(detectQueryMemoryIntent('What is the client communication rhythm for a project?'), null);
+  assert.equal(detectQueryMemoryIntent('What checks must happen before a website launches?'), null);
   assert.equal(detectQueryMemoryIntent('zephyr'), null);
 });
 
@@ -141,4 +143,30 @@ test('searchWithVerdict boosts procedural SOP on how-to queries and supports exp
   } finally {
     setup.server.close();
   }
+});
+
+test('RANK regression pin: delivery-weekly and goal-positioning rank 1 on evaluation vault without over-boosting generic what-is', async () => {
+  const vaultPath = path.resolve('samples/evaluation/vault');
+  const home = await tmp('rank-pin');
+  await mkdir(home, { recursive: true });
+  const cfg = normalize({ vaults: [{ name: 'Acme Eval', path: vaultPath }] });
+  const ctx = createContext(cfg, { env: { BRAINLINK_HOME: home, BRAINLINK_SEMANTIC: '0' }, trustedLocal: true });
+
+  const weekly = await searchWithVerdict(ctx, 'Acme Eval', 'What is the client communication rhythm for a project?', {
+    limit: 3,
+    queries: ['weekly plan check-in and demo cadence'],
+  });
+  assert.equal(weekly.results[0].path, 'Playbooks/Project Delivery Playbook.md');
+
+  const positioning = await searchWithVerdict(ctx, 'Acme Eval', 'What kind of businesses does Acme serve?', {
+    limit: 3,
+    queries: ['Acme target customer sectors'],
+  });
+  assert.equal(positioning.results[0].path, 'Strategy 2027.md');
+
+  const quality = await searchWithVerdict(ctx, 'Acme Eval', 'What checks must happen before a website launches?', {
+    limit: 5,
+    queries: ['launch quality gates accessibility performance signoff'],
+  });
+  assert.ok(quality.results.some((r) => r.path === 'Playbooks/Project Delivery Playbook.md'));
 });

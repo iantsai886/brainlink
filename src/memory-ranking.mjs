@@ -72,7 +72,7 @@ export function classifyNoteMemoryType(rel = '', meta = {}, tags = null) {
 const PROCEDURAL_INTENT = /\b(how\s+(do|to|should|can)|sop|runbook|procedure|checklist|workflow|playbook|guideline|skill|steps?\s+to|protocol)\b|怎麼做|怎么做|如何|流程|步驟|步骤|指南/i;
 const EPISODIC_INTENT = /\b(yesterday|last\s+(week|month|session|meeting|time)|what\s+happened|meeting\s+notes?|session\s+(log|summary)|transcript|timeline|when\s+did\s+we|on\s+(monday|tuesday|wednesday|thursday|friday|saturday|sunday))\b|昨天|上週|上周|上次|會議記錄|会议记录|發生了什麼|发生了什么|工作階段|会话/i;
 const WORKING_INTENT = /\b(todo|to-do|pending|open\s+loops?|handoff|hand-off|next\s+steps?|in\s+progress|action\s+items?|follow[- ]?up|blocked|current\s+task)\b|待辦|待办|未完成|交接|下一步|進行中|进行中/i;
-const SEMANTIC_INTENT = /\b(what\s+is|who\s+(is|owns)|definition|decision|decided|architecture|spec|specification|preference|pricing|profile|overview)\b|是什麼|是什么|決定|决定|架構|架构|偏好|規格|规格/i;
+const SEMANTIC_INTENT = /\b(who\s+(is|owns)|definition|decision|decided|architecture|spec|specification|preference|pricing|profile|overview)\b|決定|决定|架構|架构|偏好|規格|规格/i;
 
 export function detectQueryMemoryIntent(query) {
   const q = String(query || '').trim();

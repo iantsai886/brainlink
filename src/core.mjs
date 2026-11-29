@@ -1033,18 +1033,47 @@ export function findSecrets(text) {
 
 // Stricter sensitivity check used exclusively before sending chunks or queries to a remote
 // embedding provider. Does not alter findSecrets() for local note writes or ingestion.
+const NON_SECRET_CRED_VALUES = /^(?:true|false|yes|no|null|none|undefined|n\/a|off|on|enabled|disabled|required|optional|policy|policies|settings?|count|counts?|list|lists?|whitespace|reset|change|update|rotate|manager|vault|header|headers|field|fields|name|type|format|length|strength|expiry|expiration|check|checks|rule|rules|step|steps|guide|help|error|invalid|missing|expired)$/i;
+const CRED_KEY_LATIN = '(?:password|passwd|pwd|pw|passphrase|pin|passcode|secret|token|apikey|(?:[a-z0-9]+[_-])+(?:token|key|secret|password|passwd|pwd|passcode|pin))';
+const CRED_KEY_CJK = '(?:密碼|密码|口令|PIN碼|PIN码)';
+const RE_CRED_KV_LATIN = new RegExp(`(?:^|[\\s,;\`"'(\\[{])${CRED_KEY_LATIN}\\s*[:=：＝]\\s*["']?([^\\s"'\`,;)\\]}]+)`, 'gi');
+const RE_CRED_KV_CJK = new RegExp(`${CRED_KEY_CJK}\\s*[:=：＝]\\s*["']?([^\\s"'\`,;)\\]}]+)`, 'gi');
+const RE_CRED_NL_LATIN = new RegExp(`(?:^|[\\s,;\`"'(\\[{])${CRED_KEY_LATIN}\\s+(?:is|are|-|–|—)\\s+["']?([^\\s"'\`,;)\\]}]+)`, 'gi');
+const RE_CRED_NL_CJK = new RegExp(`${CRED_KEY_CJK}\\s*(?:是|為|为|-|–|—)\\s*["']?([^\\s"'\`,;)\\]}]+)`, 'gi');
+const RE_CRED_ADJ_LATIN = new RegExp(`(?:^|[\\s,;\`"'(\\[{])${CRED_KEY_LATIN}\\s+["']?([^\\s"'\`,;)\\]}]+)`, 'gi');
+const RE_CRED_ADJ_CJK = new RegExp(`${CRED_KEY_CJK}\\s+["']?([^\\s"'\`,;)\\]}]+)`, 'gi');
+
 const REMOTE_SENSITIVE_PATTERNS = [
-  [/(?:^|[\s,;`"'(\[{])(?:password|passwd|pwd|pin|passcode|secret|token|api[_-]?key|apikey|client[_-]?secret)\s*[:=]\s*["']?[^\s"'`,;)\]}]+/i, 'credential key-value'],
-  [/(?:密碼|密码)\s*[:=：]\s*["']?[^\s"'`,;)\]}]+/, 'credential key-value (CJK)'],
   [/\bAuthorization\s*:\s*(?:Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{4,}/i, 'authorization header'],
   [/\b[a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:[^/\s@]+@[^\s/]+/i, 'URL with embedded credentials'],
   [/\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\b/, 'JWT token'],
   [/(?<![A-Za-z0-9])[A-Z][12]\d{8}(?![A-Za-z0-9])/, 'Taiwan national ID'],
 ];
 
+function matchCredValue(text, regex, requireValueLike = false) {
+  regex.lastIndex = 0;
+  let m;
+  while ((m = regex.exec(text)) !== null) {
+    const val = String(m[1] || '').trim();
+    if (!val || NON_SECRET_CRED_VALUES.test(val)) continue;
+    if (requireValueLike) {
+      const hasDigit = /\d/.test(val);
+      const isLongNonPlain = val.length >= 6 && /[^a-z]/i.test(val);
+      if (!hasDigit && !isLongNonPlain) continue;
+    }
+    return true;
+  }
+  return false;
+}
+
 export function findRemoteSensitive(text) {
   const s = String(text ?? '');
-  const base = findSecrets(s);
-  const extra = REMOTE_SENSITIVE_PATTERNS.filter(([re]) => re.test(s)).map(([, label]) => label);
-  return [...base, ...extra];
+  const hits = [...findSecrets(s)];
+  if (matchCredValue(s, RE_CRED_KV_LATIN) || matchCredValue(s, RE_CRED_KV_CJK)) hits.push('credential key-value');
+  if (matchCredValue(s, RE_CRED_NL_LATIN) || matchCredValue(s, RE_CRED_NL_CJK)) hits.push('credential statement');
+  if (matchCredValue(s, RE_CRED_ADJ_LATIN, true) || matchCredValue(s, RE_CRED_ADJ_CJK, true)) hits.push('credential value');
+  for (const [re, label] of REMOTE_SENSITIVE_PATTERNS) {
+    if (re.test(s)) hits.push(label);
+  }
+  return hits;
 }

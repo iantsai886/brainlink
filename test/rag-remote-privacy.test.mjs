@@ -204,10 +204,31 @@ test('R1: findRemoteSensitive blocks plain-text credentials, headers, credential
     ['cred-jwt.md', 'Session eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'],
     ['tw-id-1.md', 'Applicant ID A123456789'],
     ['tw-id-2.md', 'Applicant ID F298765432'],
+    // R1b natural-language, full-width, and prefixed-key credential patterns
+    ['r1b-cjk-shi.md', '密碼是 1234'],
+    ['r1b-cjk-adj.md', '密碼 hunter2'],
+    ['r1b-cjk-acct.md', '帳號 ian 密碼 1234'],
+    ['r1b-fw-colon.md', 'password：hunter2'],
+    ['r1b-dash.md', 'Password - hunter2'],
+    ['r1b-nl-is.md', 'the password is hunter2'],
+    ['r1b-wifi-pw.md', 'wifi pw: hunter2'],
+    ['r1b-pin-adj.md', 'PIN 4821'],
+    ['r1b-passphrase.md', 'passphrase: correct horse'],
+    ['r1b-priv-key.md', 'private_key=abcdef'],
+    ['r1b-access-token.md', 'access_token: abc123'],
+    ['r1b-token-is.md', 'token is abc123'],
   ];
   const allowedProse = [
-    ['prose-policy.md', 'We need a password policy for onboarding new teammates.'],
-    ['prose-pin.md', 'Remember to reset your PIN in settings after the first login.'],
+    ['prose-policy.md', 'We need a password policy'],
+    ['prose-pin.md', 'reset your PIN in settings'],
+    ['prose-token-count.md', 'The token count was high'],
+    ['prose-secret-santa.md', 'secret santa list'],
+    ['prose-pinned-bool.md', 'pinned: true'],
+    ['prose-spin.md', 'spin: 3 times'],
+    ['prose-tokenizer.md', 'tokenizer=whitespace'],
+    ['prose-order-id.md', 'Order A1234567 shipped'],
+    ['prose-phone.md', 'Call 0912345678'],
+    ['prose-secret-bool.md', 'secret: true'],
   ];
 
   for (const [name, text] of blockedNotes) {
