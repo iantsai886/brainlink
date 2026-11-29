@@ -12,7 +12,7 @@ import path from 'node:path';
 import { appHome, configPath, loadConfig } from './config.mjs';
 import { detect } from './connectors.mjs';
 import { semanticStatus, createContext } from './core.mjs';
-import { createKeyVault } from './key-vault.mjs';
+import { createKeyVault, keyVaultHome } from './key-vault.mjs';
 import { embedKeyPath } from './embed.mjs';
 import { nowTaipeiIso } from './rsi-gate.mjs';
 
@@ -176,8 +176,9 @@ export async function runDoctor({
   if (!prefs.declined['key_vault']) {
     try {
       const homeDir = appHome(env);
-      const kv = createKeyVault(homeDir);
-      const legacyPlain = existsSync(embedKeyPath(homeDir));
+      const vaultDir = keyVaultHome(env);
+      const kv = createKeyVault(vaultDir);
+      const legacyPlain = existsSync(embedKeyPath(homeDir)) || existsSync(embedKeyPath(vaultDir));
       const stored = await kv.list();
       const unencryptedKeys = stored.filter((k) => !k.encrypted);
       const migratedEmbed = stored.find((k) => k.name === 'embed' && k.migrated_from_plain_at);

@@ -3,6 +3,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { buildAnswerReceipt } from '../../answer-receipt.mjs';
+import { keyVaultHome } from '../../key-vault.mjs';
 import { MEMORY_TYPES, MEMORY_TYPE_LABELS } from '../../memory-ranking.mjs';
 import {
   EMBED_PROVIDERS,
@@ -111,7 +112,7 @@ export function createFindRoutes({
       const ctx = localContext(cfg, { ...env, BRAINLINK_AI_PLATFORM: '' });
       const rawSem = await semanticStatus(ctx).catch(() => ({ available: false, provider: 'ollama', reason: 'unavailable' }));
       const sem = publicEmbedStatus(rawSem);
-      const savedKey = await readEmbedApiKey(ctx.dataDir);
+      const savedKey = await readEmbedApiKey(ctx.dataDir, { vaultHome: keyVaultHome(env, os), os });
       return {
         semantic: sem,
         config: {
@@ -171,10 +172,10 @@ export function createFindRoutes({
       await saveConfig(cfg, file);
       const ctx = localContext(cfg, { ...env, BRAINLINK_AI_PLATFORM: '' });
       if (typeof b?.api_key === 'string') {
-        await saveEmbedApiKey(ctx.dataDir, b.api_key);
+        await saveEmbedApiKey(ctx.dataDir, b.api_key, { vaultHome: keyVaultHome(env, os), os });
       }
       const rawSem = await semanticStatus(ctx).catch(() => ({ available: false, provider, reason: 'unavailable' }));
-      const savedKey = await readEmbedApiKey(ctx.dataDir);
+      const savedKey = await readEmbedApiKey(ctx.dataDir, { vaultHome: keyVaultHome(env, os), os });
       return {
         ok: true,
         semantic: publicEmbedStatus(rawSem),
@@ -209,7 +210,7 @@ export function createFindRoutes({
       }
       const ctx = localContext(cfg, { ...env, BRAINLINK_AI_PLATFORM: '' });
       const rawSem = await semanticStatus(ctx).catch(() => ({ available: false, provider: 'ollama', reason: 'unavailable' }));
-      const savedKey = await readEmbedApiKey(ctx.dataDir);
+      const savedKey = await readEmbedApiKey(ctx.dataDir, { vaultHome: keyVaultHome(env, os), os });
       return {
         ok: outcome?.ok !== false,
         action,

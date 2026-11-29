@@ -1,12 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, mkdir, writeFile, readFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, utimes } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   KEY_SLOTS,
+  keyVaultHome,
   createKeyVault,
   clearKeyVaultCache,
   normalizeKeyName,
@@ -150,8 +152,10 @@ test('backup-key.bin migrates into encrypted backup slot, deletes plain file, an
   clearKeyVaultCache();
   const home = await tmp('migrate-backup');
   const env = { BRAINLINK_HOME: home };
-  const created = await createOrReadBackupRecoveryKey(env);
-  assert.equal(created.key.length, 43);
+  const rawKey = randomBytes(32);
+  const recoveryText = rawKey.toString('base64url');
+  assert.equal(recoveryText.length, 43);
+  await writeFile(backupKeyFilePath(env), rawKey, { mode: 0o600 });
   assert.equal(existsSync(backupKeyFilePath(env)), true);
 
   const mock = makeMockBackend();
@@ -161,7 +165,128 @@ test('backup-key.bin migrates into encrypted backup slot, deletes plain file, an
 
   // readBackupKey reads from encrypted backup slot and matches 43-char recovery key byte-for-byte
   const keyBuf = await readBackupKey(env, { backend: mock });
-  assert.deepEqual(keyBuf, parseBackupKey(created.key));
+  assert.deepEqual(keyBuf, parseBackupKey(recoveryText));
+});
+
+test('PR19 review fixes: unified Windows home (BRAINLINK_HOME unset), two-step backup migration confirm, honest unencrypted badge, cross-process cache invalidation, and no stderr leak', async () => {
+  clearKeyVaultCache();
+  // (1) Windows path unity when BRAINLINK_HOME is unset: Local AppData used for ALL slots
+  const root = await tmp('pr19-fixes');
+  const localAppData = path.join(root, 'Local');
+  const roamingAppData = path.join(root, 'Roaming');
+  const winEnv = { LOCALAPPDATA: localAppData, APPDATA: roamingAppData };
+  const resolvedWinHome = keyVaultHome(winEnv, 'win32');
+  assert.equal(resolvedWinHome, path.join(localAppData, 'BrainLink'));
+  assert.equal(backupKeyFilePath(winEnv, 'win32'), path.join(localAppData, 'BrainLink', 'backup-key.bin'));
+
+  // (4) Cross-process cache invalidation when keys/index.json mtime changes
+  const cacheHome = path.join(root, 'cache-home');
+  const mock = makeMockBackend();
+  const kv = createKeyVault(cacheHome, { backend: mock });
+  await kv.set('embed', 'sk-first-value-11112222');
+  assert.equal(await kv.get('embed'), 'sk-first-value-11112222');
+  assert.equal(mock.calls, 0);
+  // Simulate another process updating the backend + bumping index.json mtime
+  await mock.set('embed', 'sk-rotated-in-other-proc-9999');
+  const idxFile = path.join(cacheHome, 'keys', 'index.json');
+  const future = new Date(Date.now() + 5000);
+  await utimes(idxFile, future, future);
+  assert.equal(await kv.get('embed'), 'sk-rotated-in-other-proc-9999');
+  assert.equal(mock.calls, 1);
+
+  // (6) Helper stderr containing secret is NEVER included in thrown errors
+  const secretLeak = 'sk-STDERR-CANARY-NEVER-LEAK-776655';
+  const failingSpawn = () => {
+    const child = new EventEmitter();
+    child.stdout = new EventEmitter();
+    child.stderr = new EventEmitter();
+    child.stdin = {
+      write() {},
+      end() {
+        queueMicrotask(() => {
+          child.stderr.emit('data', Buffer.from(`security: failed on ${secretLeak}`));
+          child.emit('close', 1);
+        });
+      },
+    };
+    child.kill = () => {};
+    return child;
+  };
+  const macBackend = createMacKeychainBackend(failingSpawn);
+  await assert.rejects(
+    () => macBackend.set('embed', secretLeak),
+    (err) => !String(err.message).includes(secretLeak),
+  );
+
+  // (2) Two-step backup-key.bin migration preview + explicit confirmation AND (3) honest Unencrypted badge on file-0600 fallback
+  const setupHome = path.join(root, 'setup-home');
+  const vaultDir = path.join(root, 'vault');
+  const userHome = path.join(root, 'user');
+  await mkdir(setupHome, { recursive: true });
+  await mkdir(vaultDir, { recursive: true });
+  await mkdir(userHome, { recursive: true });
+  await writeFile(path.join(vaultDir, 'Note.md'), '# Note\nTest.\n');
+  await saveConfig(normalize({ vaults: [{ name: 'Brain', path: vaultDir }] }), path.join(setupHome, 'config.json'));
+
+  const legacyRaw = randomBytes(32);
+  const legacyText = legacyRaw.toString('base64url');
+  const legacyBin = path.join(setupHome, 'backup-key.bin');
+  await writeFile(legacyBin, legacyRaw, { mode: 0o600 });
+
+  // Backend that simulates file-0600 fallback on set()
+  const fallbackMap = new Map();
+  const fallbackBackend = {
+    id: 'linux-libsecret',
+    label: 'Linux Keyring (libsecret)',
+    encrypted: true,
+    async get(name) { return fallbackMap.get(name) || ''; },
+    async set(name, val) { fallbackMap.set(name, val); return { backend: 'file-0600', encrypted: false }; },
+    async del(name) { fallbackMap.delete(name); },
+  };
+
+  const setup = await startSetup({
+    env: { BRAINLINK_HOME: setupHome },
+    home: userHome,
+    os: 'linux',
+    port: 0,
+    openUrl: null,
+    useCli: false,
+    keyVaultBackend: fallbackBackend,
+  });
+  try {
+    // Preview returns 43-char recovery key + profile-reset warning and keeps backup-key.bin intact
+    const prevRes = await fetch(`http://127.0.0.1:${setup.port}/api/keys/migrate-backup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-BrainLink-Token': setup.token },
+      body: JSON.stringify({ confirm: false }),
+    });
+    assert.equal(prevRes.status, 200);
+    const prevBody = await prevRes.json();
+    assert.equal(prevBody.preview, true);
+    assert.equal(prevBody.recovery_key, legacyText);
+    assert.match(prevBody.warning, /profile reset|another PC/i);
+    assert.equal(existsSync(legacyBin), true, 'Preview must NOT delete backup-key.bin');
+
+    // Confirm migrates and deletes backup-key.bin
+    const confRes = await fetch(`http://127.0.0.1:${setup.port}/api/keys/migrate-backup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-BrainLink-Token': setup.token },
+      body: JSON.stringify({ confirm: true, saved_recovery_key: true }),
+    });
+    assert.equal(confRes.status, 200);
+    assert.equal((await confRes.json()).migrated, true);
+    assert.equal(existsSync(legacyBin), false, 'Confirmed migration must delete backup-key.bin');
+
+    // (3) Honest badge: since fallbackBackend returned encrypted: false (file-0600), GET /api/keys MUST report encrypted: false
+    const getRes = await fetch(`http://127.0.0.1:${setup.port}/api/keys`, {
+      headers: { 'X-BrainLink-Token': setup.token },
+    });
+    const getBody = await getRes.json();
+    assert.equal(getBody.encrypted, false, 'Top-level encrypted status must be false when any key fell back to file-0600');
+    assert.equal(getBody.backend, 'file-0600');
+  } finally {
+    setup.server.close();
+  }
 });
 
 test('Windows DPAPI encrypts on disk (no plaintext in .dpapi) and fails closed with no plaintext fallback', { skip: process.platform !== 'win32' }, async () => {

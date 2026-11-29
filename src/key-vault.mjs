@@ -8,23 +8,40 @@
 // - "Zero raw-key exposure" applies specifically to BrainLink's own outputs (HTTP responses,
 //   MCP tools, CLI output, config.json, Markdown vaults, and logs).
 // - Secrets are passed to OS helpers exclusively over stdin — never via CLI argv or env vars.
-// - On Windows, the vault fails closed with no plaintext fallback.
-// - Decrypted values are cached in memory per slot and invalidated on set/remove.
+// - Helper stderr is never interpolated into thrown errors (macOS `security -i` could echo stdin).
+// - On Windows, the vault lives in Local AppData (%LOCALAPPDATA%\BrainLink when BRAINLINK_HOME is
+//   unset, because DPAPI blobs are machine+user bound and must not roam) and fails closed with no
+//   plaintext fallback.
+// - Decrypted values are cached in memory per slot and automatically invalidated across processes
+//   whenever keys/index.json mtime changes.
 
-import { readFile, writeFile, mkdir, rename, unlink } from 'node:fs/promises';
+import { readFile, writeFile, mkdir, rename, unlink, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
+import { homedir } from 'node:os';
 import path from 'node:path';
+import { appHome } from './app-home.mjs';
 
 export const KEY_VAULT_SERVICE = 'ai.brainlink.keys';
 export const KEY_SLOTS = Object.freeze(['embed', 'reranker', 'backup']);
 const KEY_SLOT_SET = new Set(KEY_SLOTS);
 
-const memoryCache = new Map();
+const memoryCache = new Map(); // cacheKey -> { value, indexMtimeMs }
 
 export function clearKeyVaultCache() {
   memoryCache.clear();
+}
+
+// Single canonical home for all key slots (embed, reranker, backup).
+// On Windows without BRAINLINK_HOME, use Local AppData (non-roaming) so DPAPI blobs never roam.
+export function keyVaultHome(env = process.env, os = process.platform) {
+  if (env?.BRAINLINK_HOME) return path.resolve(env.BRAINLINK_HOME);
+  if (os === 'win32') {
+    const localBase = env?.LOCALAPPDATA || path.join(homedir(), 'AppData', 'Local');
+    return path.join(localBase, 'BrainLink');
+  }
+  return appHome(env);
 }
 
 export function validKeyName(name) {
@@ -53,11 +70,11 @@ function runWithStdin(spawnFn, cmd, args, stdinText = '', timeoutMs = 15_000) {
     }, timeoutMs);
     child.stdout.on('data', (d) => { stdout += d.toString('utf8'); });
     child.stderr.on('data', (d) => { stderr += d.toString('utf8'); });
-    child.on('error', (err) => {
+    child.on('error', () => {
       if (done) return;
       done = true;
       clearTimeout(timer);
-      resolve({ ok: false, code: -1, stdout, stderr: err.message });
+      resolve({ ok: false, code: -1, stdout, stderr: '' });
     });
     child.on('close', (code) => {
       if (done) return;
@@ -91,6 +108,11 @@ function indexPath(homeDir) {
   return path.join(homeDir, 'keys', 'index.json');
 }
 
+async function indexMtimeMs(homeDir) {
+  try { return (await stat(indexPath(homeDir))).mtimeMs; }
+  catch { return 0; }
+}
+
 const PS_PROTECT = [
   'Add-Type -AssemblyName System.Security',
   '$plain = [Console]::In.ReadToEnd()',
@@ -118,13 +140,13 @@ export function createWindowsDpapiBackend(homeDir, spawnFn = spawn) {
       const b64 = (await readFile(f, 'utf8')).trim();
       if (!b64) return '';
       const r = await runWithStdin(spawnFn, 'powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', PS_UNPROTECT], b64);
-      if (!r.ok) throw new Error(`Windows DPAPI decrypt failed: ${r.stderr.trim() || 'unknown error'}`);
+      if (!r.ok) throw new Error('Windows DPAPI decrypt failed.');
       return r.stdout;
     },
     async set(name, secret) {
       const r = await runWithStdin(spawnFn, 'powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', PS_PROTECT], secret);
       if (!r.ok || !r.stdout.trim()) {
-        throw new Error(`Windows DPAPI encrypt failed: ${r.stderr.trim() || 'unknown error'}`);
+        throw new Error('Windows DPAPI encrypt failed.');
       }
       await atomicWrite(dpapiFile(homeDir, name), r.stdout.trim() + '\n', 0o600);
     },
@@ -147,9 +169,10 @@ export function createMacKeychainBackend(spawnFn = spawn) {
       if (/[\r\n\0]/.test(secret)) throw new Error('Key value cannot contain newlines or null bytes.');
       const escaped = secret.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
       // Pass secret via `security -i` stdin so it never appears in argv or process lists (`ps`).
+      // Never include helper stderr in errors because `security -i` may echo the command line.
       const cmd = `add-generic-password -U -s "${KEY_VAULT_SERVICE}" -a "${name}" -w "${escaped}"\n`;
       const r = await runWithStdin(spawnFn, 'security', ['-i'], cmd);
-      if (!r.ok) throw new Error(`macOS Keychain store failed: ${r.stderr.trim() || 'unknown error'}`);
+      if (!r.ok) throw new Error('macOS Keychain store failed.');
     },
     async del(name) {
       await runWithStdin(spawnFn, 'security', ['delete-generic-password', '-s', KEY_VAULT_SERVICE, '-a', name]);
@@ -180,7 +203,7 @@ export function createLinuxLibsecretBackend(homeDir, { allowFileFallback = false
         await atomicWrite(file0600Path(homeDir, name), secret + '\n', 0o600);
         return { backend: 'file-0600', encrypted: false };
       }
-      throw new Error(`Linux keyring unavailable: ${r.stderr.trim() || 'secret-tool failed'}`);
+      throw new Error('Linux keyring store failed.');
     },
     async del(name) {
       await runWithStdin(spawnFn, 'secret-tool', ['clear', 'service', KEY_VAULT_SERVICE, 'account', name]);
@@ -216,6 +239,7 @@ export function createKeyVault(homeDir, opts = {}) {
   }
 
   return {
+    homeDir: path.resolve(homeDir),
     backendId: backend.id,
     backendLabel: backend.label,
     encrypted: Boolean(backend.encrypted),
@@ -230,9 +254,13 @@ export function createKeyVault(homeDir, opts = {}) {
     async get(rawName, { bypassCache = false } = {}) {
       const name = normalizeKeyName(rawName);
       const ck = cacheKey(name);
-      if (!bypassCache && memoryCache.has(ck)) return memoryCache.get(ck);
+      const mtime = await indexMtimeMs(homeDir);
+      if (!bypassCache && memoryCache.has(ck)) {
+        const entry = memoryCache.get(ck);
+        if (entry.indexMtimeMs === mtime) return entry.value;
+      }
       const val = await backend.get(name);
-      if (val) memoryCache.set(ck, val);
+      if (val) memoryCache.set(ck, { value: val, indexMtimeMs: mtime });
       else memoryCache.delete(ck);
       return val;
     },
@@ -260,7 +288,8 @@ export function createKeyVault(homeDir, opts = {}) {
       };
       idx.keys[name] = record;
       await writeIndex(idx);
-      memoryCache.set(cacheKey(name), value);
+      const mtime = await indexMtimeMs(homeDir);
+      memoryCache.set(cacheKey(name), { value, indexMtimeMs: mtime });
       return record;
     },
 

@@ -1,24 +1,25 @@
 // Local Setup routes for the OS-encrypted Local Key Vault (Phase 1 slots: embed, reranker, backup).
-// Returns non-secret metadata ONLY — never echoes raw key values.
+// Returns non-secret metadata ONLY — never echoes raw API keys.
 import { existsSync } from 'node:fs';
-import { createKeyVault, KEY_SLOTS } from '../../key-vault.mjs';
-import { backupKeyFilePath, migrateBackupKeyToVault } from '../../backup-key.mjs';
-import { appHome } from '../../app-home.mjs';
+import { createKeyVault, keyVaultHome, KEY_SLOTS } from '../../key-vault.mjs';
+import { backupKeyFilePath, previewLegacyBackupKey, migrateBackupKeyToVault } from '../../backup-key.mjs';
 
 export function createKeyRoutes({ env, os = process.platform, keyVaultBackend = null }) {
   const kvOpts = { os, ...(keyVaultBackend ? { backend: keyVaultBackend } : {}) };
-  const vault = () => createKeyVault(appHome(env), kvOpts);
+  const vault = () => createKeyVault(keyVaultHome(env, os), kvOpts);
 
   return {
     'GET /api/keys': async () => {
       const kv = vault();
       const keys = await kv.list();
+      const anyUnencrypted = keys.some((k) => k.encrypted !== true);
+      const effectiveEncrypted = Boolean(kv.encrypted && !anyUnencrypted);
       return {
-        backend: kv.backendId,
-        backend_label: kv.backendLabel,
-        encrypted: kv.encrypted,
+        backend: anyUnencrypted ? 'file-0600' : kv.backendId,
+        backend_label: anyUnencrypted ? `${kv.backendLabel} (file-0600 fallback active)` : kv.backendLabel,
+        encrypted: effectiveEncrypted,
         slots: KEY_SLOTS,
-        legacy_backup_file: existsSync(backupKeyFilePath(env)),
+        legacy_backup_file: existsSync(backupKeyFilePath(env, os)),
         keys,
       };
     },
@@ -32,15 +33,21 @@ export function createKeyRoutes({ env, os = process.platform, keyVaultBackend = 
         label: b?.label,
         provider_host: b?.provider_host,
       });
+      const keys = await kv.list();
+      const anyUnencrypted = keys.some((k) => k.encrypted !== true);
       return {
         ok: true,
-        backend: kv.backendId,
-        backend_label: kv.backendLabel,
-        encrypted: record.encrypted,
+        backend: anyUnencrypted ? 'file-0600' : kv.backendId,
+        backend_label: anyUnencrypted ? `${kv.backendLabel} (file-0600 fallback active)` : kv.backendLabel,
+        encrypted: Boolean(record.encrypted && !anyUnencrypted),
         key: record,
       };
     },
-    'POST /api/keys/migrate-backup': async () => {
+    'POST /api/keys/migrate-backup': async (b) => {
+      if (b?.confirm !== true || b?.saved_recovery_key !== true) {
+        const preview = await previewLegacyBackupKey(env, kvOpts);
+        return { ok: true, preview: true, ...preview };
+      }
       const res = await migrateBackupKeyToVault(env, kvOpts);
       return { ok: true, ...res };
     },

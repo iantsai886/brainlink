@@ -2281,7 +2281,15 @@ async function loadKeys() {
 }
 if ($('keys-refresh')) $('keys-refresh').onclick = () => loadKeys();
 if ($('keys-migrate-backup')) $('keys-migrate-backup').onclick = () => act(async () => {
-  const res = await api('POST', '/api/keys/migrate-backup', {});
+  const preview = await api('POST', '/api/keys/migrate-backup', { confirm: false });
+  if (!preview.exists) {
+    if ($('keys-msg')) $('keys-msg').textContent = 'No legacy backup-key.bin found.';
+    await loadKeys();
+    return;
+  }
+  const ok = await confirmInPage(`Your 43-character backup recovery key:\n\n${preview.recovery_key}\n\n${preview.warning}\n\nConfirm that you have saved this recovery key before migrating and deleting backup-key.bin.`);
+  if (!ok) return;
+  const res = await api('POST', '/api/keys/migrate-backup', { confirm: true, saved_recovery_key: true });
   if ($('keys-msg')) $('keys-msg').textContent = res.migrated ? 'Migrated backup-key.bin into the encrypted Local Key Vault and deleted the plain file.' : 'No legacy backup-key.bin found.';
   await loadKeys();
 });
