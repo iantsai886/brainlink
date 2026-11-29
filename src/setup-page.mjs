@@ -11,6 +11,7 @@ const DESTINATION_PARTS = Object.freeze([
   'review/tidy.html',
   'review/sessions.html',
   'review/ingestion.html',
+  'home/agent-board.html',
   'home/handoffs.html',
 ]);
 

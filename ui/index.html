@@ -208,6 +208,7 @@ main #ready, main #ask-panel, main #brain-panel, main #sessions-panel, main #s-c
 
   <!-- brainlink-include:find/ask.html -->
 
+  <!-- brainlink-include:home/agent-board.html -->
   <section class="big" id="ready" hidden>
     <h2 id="ready-title"></h2>
     <p class="hint" id="ready-sub"></p>
@@ -988,7 +989,7 @@ async function ensureLocale(saved) {
 // Five top-level destinations. Every section belongs to exactly one group; choosing a group
 // shows only its sections, so the page is no longer one long scroll. Groups apply only while
 // the main navigation is visible, so onboarding screens are never filtered.
-const NAV_GROUPS = {"home":["ready","handoffs-panel"],"find":["ask-panel","brain-panel"],"review":["proposal-review-panel","memory-review-panel","decision-reviews-panel","conflicts-panel","tidy-panel","sessions-panel","s-ingestion"],"access":["s-connect","s-mcp-profile","s-vault","s-agents","agents-panel","twin-profiles-panel","s-test"],"system":["s-backup","s-sync","s-background","s-brief","s-updates","s-reranker","s-keys","s-share","rsi-panel","help-panel"]};
+const NAV_GROUPS = {"home":["agent-board-panel","ready","handoffs-panel"],"find":["ask-panel","brain-panel"],"review":["proposal-review-panel","memory-review-panel","decision-reviews-panel","conflicts-panel","tidy-panel","sessions-panel","s-ingestion"],"access":["s-connect","s-mcp-profile","s-vault","s-agents","agents-panel","twin-profiles-panel","s-test"],"system":["s-backup","s-sync","s-background","s-brief","s-updates","s-reranker","s-keys","s-share","rsi-panel","help-panel"]};
 const ADVANCED_PANEL_IDS = ["handoffs-panel","brain-panel","s-agents","agents-panel","twin-profiles-panel","s-test",...NAV_GROUPS.review,...NAV_GROUPS.system];
 const navGroupOf = (id) => Object.keys(NAV_GROUPS).find((group) => NAV_GROUPS[group].includes(id)) || null;
 for (const [group, ids] of Object.entries(NAV_GROUPS)) for (const id of ids) $(id)?.setAttribute('data-nav-group', group);
@@ -2248,6 +2249,54 @@ if ($('ask-rag-toggle')) $('ask-rag-toggle').onclick = () => {
   if (el) { el.hidden = !el.hidden; syncRagFormFields(); }
 };
 if ($('rag-provider')) $('rag-provider').onchange = syncRagFormFields;
+async function loadAgentBoard() {
+  const waitEl = $('agent-board-waiting');
+  const itemsEl = $('agent-board-items');
+  const tbody = $('agent-board-agents');
+  if (!waitEl || !tbody) return;
+  try {
+    const b = await api('GET', '/api/agent-board');
+    const w = b.waiting || {};
+    const pillBtn = (count, label, target) => `<a href="${target}" class="pill${count > 0 ? ' ask-old' : ''}" style="text-decoration:none">${esc(String(count))} ${esc(label)}</a>`;
+    waitEl.innerHTML = [
+      pillBtn(w.pending_proposals_count || 0, 'drafts to approve', '#proposal-review-panel'),
+      pillBtn(w.pending_handoffs_count || 0, 'handoffs waiting', '#handoffs-panel'),
+      pillBtn(w.due_decisions_count || 0, 'due decisions', '#decision-reviews-panel'),
+      `<span class="pill${(w.open_errata_count || 0) > 0 ? ' ask-old' : ''}">${esc(String(w.open_errata_count || 0))} open errata</span>`,
+    ].join('');
+    if (itemsEl) {
+      const cards = [];
+      for (const p of w.pending_proposals || []) {
+        cards.push(`<div class="card"><b>Draft:</b> ${esc(p.title)} <span class="muted">· ${esc(p.vault)} · ${esc(p.agent)}</span></div>`);
+      }
+      for (const h of w.pending_handoffs || []) {
+        cards.push(`<div class="card"><b>Handoff:</b> ${esc(h.title)} <span class="muted">· ${esc(h.from || 'AI')} → ${esc(h.to || 'next AI')}</span></div>`);
+      }
+      for (const d of w.due_decisions || []) {
+        cards.push(`<div class="card"><b>Due decision:</b> ${esc(d.title)} <span class="muted">· ${esc(d.vault)}${d.review_date ? ` · ${esc(d.review_date)}` : ''}</span></div>`);
+      }
+      const privCount = (w.private_proposals_count || 0) + (w.private_handoffs_count || 0) + (w.private_due_decisions_count || 0);
+      if (privCount > 0) {
+        cards.push(`<div class="card muted" style="font-size:13px">${esc(String(privCount))} item(s) waiting in private vaults (titles hidden).</div>`);
+      }
+      itemsEl.innerHTML = cards.join('');
+    }
+    const statusLabel = { active_recent: 'Active (<1h)', idle: 'Idle', never_connected: 'Never connected', revoked: 'Revoked' };
+    tbody.innerHTML = (b.agents || []).length
+      ? b.agents.map((a) => `<tr><td><b>${esc(a.name)}</b></td><td>${esc((a.profiles || []).join(', ') || 'Unassigned')}</td><td class="mono">${esc(a.last_tool || '—')}</td><td>${esc(String(a.calls_24h || 0))}</td><td><span class="pill${a.status === 'active_recent' ? ' on' : ''}">${esc(statusLabel[a.status] || a.status)}</span></td></tr>`).join('')
+      : '<tr><td colspan="5" class="muted">No named AI agents connected yet.</td></tr>';
+    const appsTbody = $('agent-board-apps');
+    if (appsTbody) {
+      appsTbody.innerHTML = (b.apps || []).length
+        ? b.apps.map((app) => `<tr><td><b>${esc(app.platform)}</b></td><td>${esc(app.client_role || '—')}</td><td class="mono">${esc(app.last_tool || '—')}</td><td>${esc(String(app.calls_24h || 0))}</td><td><span class="pill${app.status === 'active_recent' ? ' on' : ''}">${esc(statusLabel[app.status] || app.status)}</span></td></tr>`).join('')
+        : '<tr><td colspan="5" class="muted">No stdio app activity recorded yet.</td></tr>';
+    }
+  } catch (err) {
+    tbody.innerHTML = `<tr><td colspan="5" class="muted">${esc(err.message)}</td></tr>`;
+    if ($('agent-board-apps')) $('agent-board-apps').innerHTML = '';
+  }
+}
+if ($('agent-board-refresh')) $('agent-board-refresh').onclick = () => loadAgentBoard();
 async function loadKeys() {
   const pill = $('keys-backend-pill');
   const listEl = $('keys-list');
@@ -2761,7 +2810,14 @@ async function load() {
   if (hasVault && !onboardingSync) loadWeeklyBenchmark().catch(e => { $('rsi-weekly-status').textContent = e.message; });
   if (hasVault && !onboardingSync) loadDiscovery().catch(e => { $('rsi-discovery-status').textContent = e.message; });
   if (hasVault && !onboardingSync) loadObservations().catch(e => { $('rsi-observe-status').textContent = e.message; });
-  if (hasVault && !guidedFirstRun) { refreshRagStatus().catch(() => {}); loadKeys().catch(() => {}); }
+  if (hasVault && !guidedFirstRun) {
+    if ($('agent-board-panel')) $('agent-board-panel').hidden = false;
+    refreshRagStatus().catch(() => {});
+    loadKeys().catch(() => {});
+    loadAgentBoard().catch(() => {});
+  } else if ($('agent-board-panel')) {
+    $('agent-board-panel').hidden = true;
+  }
   if (guidedFirstRun) {
     for (const id of ['ready','brain-panel','memory-review-panel','proposal-review-panel','decision-reviews-panel','conflicts-panel','tidy-panel','twin-profiles-panel','ask-panel','sessions-panel','handoffs-panel','rsi-panel','sync-onboarding']) $(id).hidden = true;
   }

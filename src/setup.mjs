@@ -82,6 +82,7 @@ import { createMcpRoutes } from './setup/routes/mcp.mjs';
 import { createRsiRoutes } from './setup/routes/rsi.mjs';
 import { createAdvancedRoutes } from './setup/routes/advanced.mjs';
 import { createKeyRoutes } from './setup/routes/keys.mjs';
+import { createAgentBoardRoutes } from './setup/routes/agent-board.mjs';
 
 const GRAPH_NOTE_MUTATIONS = new Set([
   '/api/graph3d/note/save',
@@ -2679,6 +2680,7 @@ export async function startSetup(opts = {}) {
     },
     ...createFindRoutes({ file, env, os, openUrl: opts.openUrl || null, ollamaRunner: opts.ollamaRunner || null, normalize, loadConfig, saveConfig, localContext, searchWithVerdict, createReplayMisses, semanticStatus, plainText, readNote, loadVault, resolveNoteWikilinks }),
     ...createKeyRoutes({ env, os, keyVaultBackend: opts.keyVaultBackend || null }),
+    ...createAgentBoardRoutes({ file, env, normalize, loadConfig, localContext }),
   };
 
   const server = createServer(async (req, res) => {
