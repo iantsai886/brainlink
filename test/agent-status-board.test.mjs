@@ -237,3 +237,218 @@ test('Agent Status Board counts private handoff vault items without revealing ti
     setup.server.close();
   }
 });
+
+test('Agent Status Board reports stdio Apps grouped by platform + client_role without leaking paths', async () => {
+  const root = await tmp('stdio-apps');
+  const home = path.join(root, 'home');
+  const userHome = path.join(root, 'user');
+  await mkdir(home, { recursive: true });
+  await mkdir(userHome, { recursive: true });
+  const env = { BRAINLINK_HOME: home };
+  await saveConfig(normalize({ vaults: [] }), path.join(home, 'config.json'));
+
+  const now = Date.now();
+  const recentIso = new Date(now - 5 * 60 * 1000).toISOString();
+  const recentIso2 = new Date(now - 2 * 60 * 1000).toISOString();
+  const idleIso = new Date(now - 3 * 60 * 60 * 1000).toISOString();
+  const oldIso = new Date(now - 30 * 60 * 60 * 1000).toISOString();
+  const stdioPathCanary = 'Shared/STDIO_RETRIEVED_CANARY_1199.md';
+
+  // Realistic stdio entries written by `brainlink serve` (agent: null, platform set)
+  await logActivity(env, {
+    at: recentIso,
+    agent: null,
+    platform: 'Claude',
+    client_role: 'unknown',
+    mode: 'stdio',
+    tool: 'vault_search',
+    ok: true,
+    retrieved_notes: [stdioPathCanary],
+  });
+  await logActivity(env, {
+    at: recentIso2,
+    agent: null,
+    platform: 'Claude',
+    client_role: 'unknown',
+    mode: 'stdio',
+    tool: 'context_packet',
+    ok: true,
+    retrieved_notes: [stdioPathCanary],
+  });
+  await logActivity(env, {
+    at: recentIso,
+    agent: null,
+    platform: 'ChatGPT Codex',
+    client_role: 'architect',
+    mode: 'stdio',
+    tool: 'vault_read_note',
+    ok: true,
+  });
+  await logActivity(env, {
+    at: idleIso,
+    agent: null,
+    platform: 'Cursor',
+    mode: 'stdio',
+    tool: 'vault_recent',
+    ok: true,
+  });
+  await logActivity(env, {
+    at: oldIso,
+    agent: null,
+    platform: 'Cursor',
+    mode: 'stdio',
+    tool: 'vault_search',
+    ok: true,
+  });
+  // Setup internal health check should not appear as a user app connection
+  await logActivity(env, {
+    at: recentIso2,
+    agent: null,
+    platform: 'HealthCheckNoise',
+    mode: 'health-check',
+    tool: 'brain_brief',
+    ok: true,
+  });
+
+  const setup = await startSetup({
+    env,
+    home: userHome,
+    os: 'win32',
+    port: 0,
+    openUrl: null,
+    useCli: false,
+  });
+  try {
+    const res = await fetch(`http://127.0.0.1:${setup.port}/api/agent-board`, {
+      headers: { 'X-BrainLink-Token': setup.token },
+    });
+    assert.equal(res.status, 200);
+    const rawText = await res.text();
+    assert.ok(!rawText.includes(stdioPathCanary), 'stdio retrieved_notes path must NEVER appear in Apps');
+    assert.ok(!rawText.includes('HealthCheckNoise'), 'internal health-check entries must not appear in Apps');
+
+    const body = JSON.parse(rawText);
+    assert.equal(body.apps.length, 3);
+
+    const claude = body.apps.find((a) => a.platform === 'Claude');
+    assert.equal(claude.client_role, null);
+    assert.equal(claude.status, 'active_recent');
+    assert.equal(claude.last_tool, 'context_packet');
+    assert.equal(claude.calls_24h, 2);
+    assert.ok(claude.last_seen_at);
+
+    const codex = body.apps.find((a) => a.platform === 'ChatGPT Codex');
+    assert.equal(codex.client_role, 'architect');
+    assert.equal(codex.status, 'active_recent');
+    assert.equal(codex.last_tool, 'vault_read_note');
+    assert.equal(codex.calls_24h, 1);
+
+    const cursor = body.apps.find((a) => a.platform === 'Cursor');
+    assert.equal(cursor.client_role, null);
+    assert.equal(cursor.status, 'idle');
+    assert.equal(cursor.last_tool, 'vault_recent');
+    assert.equal(cursor.calls_24h, 1);
+  } finally {
+    setup.server.close();
+  }
+});
+
+test('Agent Status Board treats shared-vault drafts with private frontmatter and renamed/case-variant private vault drafts as private (count only)', async () => {
+  const root = await tmp('draft-priv-match');
+  const sharedDir = path.join(root, 'shared-vault');
+  const privateDir = path.join(root, 'private-vault');
+  const home = path.join(root, 'home');
+  const userHome = path.join(root, 'user');
+  await mkdir(sharedDir, { recursive: true });
+  await mkdir(privateDir, { recursive: true });
+  await mkdir(home, { recursive: true });
+  await mkdir(userHome, { recursive: true });
+
+  const env = { BRAINLINK_HOME: home };
+  await saveConfig(normalize({
+    vaults: [
+      { name: 'Shared', path: sharedDir, private: false },
+      { name: 'PrivateVault', path: privateDir, private: true },
+    ],
+  }), path.join(home, 'config.json'));
+
+  const sharedPrivateDraftCanary = 'SHARED_PRIVATE_FM_DRAFT_CANARY_7001';
+  const spacedPrivateDraftCanary = 'SPACED_PRIVATE_FM_DRAFT_CANARY_7002';
+  const caseVariantVaultCanary = 'CASE_VARIANT_PRIV_VAULT_CANARY_7003';
+  const renamedVaultPathCanary = 'RENAMED_PRIV_VAULT_PATH_CANARY_7004';
+
+  const inbox = createProposalInbox({ home });
+  // 1. Shared vault draft with standard private: true frontmatter
+  await inbox.add({
+    vault: 'Shared',
+    vaultPath: sharedDir,
+    path: `Inbox/${sharedPrivateDraftCanary}.md`,
+    content: `---\nprivate: true\n---\n# ${sharedPrivateDraftCanary}\nHidden.\n`,
+    tool: 'propose_note',
+    agent: 'Claude Work',
+  });
+  // 2. Shared vault draft with spaced `private : true` frontmatter
+  await inbox.add({
+    vault: 'Shared',
+    vaultPath: sharedDir,
+    path: `Inbox/${spacedPrivateDraftCanary}.md`,
+    content: `---\nprivate : true\n---\n# ${spacedPrivateDraftCanary}\nHidden spaced.\n`,
+    tool: 'propose_note',
+    agent: 'Claude Work',
+  });
+  // 3. Private vault draft with different vault-name casing
+  await inbox.add({
+    vault: 'privatevault',
+    vaultPath: privateDir,
+    path: `Inbox/${caseVariantVaultCanary}.md`,
+    content: `# ${caseVariantVaultCanary}\nCase variant.\n`,
+    tool: 'propose_note',
+    agent: 'Claude Work',
+  });
+  // 4. Private vault draft whose vault name was later renamed, matched via vault_ref (path hash)
+  await inbox.add({
+    vault: 'OldPrivateVaultName',
+    vaultPath: privateDir,
+    path: `Inbox/${renamedVaultPathCanary}.md`,
+    content: `# ${renamedVaultPathCanary}\nMatched by path hash.\n`,
+    tool: 'propose_note',
+    agent: 'Claude Work',
+  });
+  // 5. Normal visible shared draft
+  await inbox.add({
+    vault: 'Shared',
+    vaultPath: sharedDir,
+    path: 'Inbox/Visible Shared Draft.md',
+    content: '# Visible Shared Draft\n\nPublic content.\n',
+    tool: 'propose_note',
+    agent: 'Claude Work',
+  });
+
+  const setup = await startSetup({
+    env,
+    home: userHome,
+    os: 'win32',
+    port: 0,
+    openUrl: null,
+    useCli: false,
+  });
+  try {
+    const res = await fetch(`http://127.0.0.1:${setup.port}/api/agent-board`, {
+      headers: { 'X-BrainLink-Token': setup.token },
+    });
+    assert.equal(res.status, 200);
+    const rawText = await res.text();
+    assert.ok(!rawText.includes(sharedPrivateDraftCanary), 'Shared draft with private: true frontmatter must NEVER leak');
+    assert.ok(!rawText.includes(spacedPrivateDraftCanary), 'Shared draft with spaced private : true frontmatter must NEVER leak');
+    assert.ok(!rawText.includes(caseVariantVaultCanary), 'Case-variant private vault draft must NEVER leak');
+    assert.ok(!rawText.includes(renamedVaultPathCanary), 'Path-matched private vault draft must NEVER leak');
+
+    const body = JSON.parse(rawText);
+    assert.equal(body.waiting.pending_proposals_count, 5);
+    assert.equal(body.waiting.private_proposals_count, 4);
+    assert.equal(body.waiting.pending_proposals.length, 1);
+    assert.equal(body.waiting.pending_proposals[0].title, 'Visible Shared Draft');
+  } finally {
+    setup.server.close();
+  }
+});

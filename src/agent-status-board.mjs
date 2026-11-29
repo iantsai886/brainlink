@@ -8,8 +8,11 @@
 // - Reuses existing privacy-filtered helpers for shared vaults (private frontmatter and
 //   excluded folders are never surfaced).
 
+import { createHash } from 'node:crypto';
+import { realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { appHome } from './app-home.mjs';
+import { parseFrontmatter, isPrivateMeta, fmSaysPrivate } from './core.mjs';
 import { readActivity } from './runtime.mjs';
 import { createProposalInbox } from './proposal-inbox.mjs';
 import { listHandoffs } from './writes.mjs';
@@ -26,11 +29,54 @@ function toMs(iso) {
   return Number.isFinite(t) ? t : 0;
 }
 
+const digest = (value) => createHash('sha256').update(value).digest('hex');
+
+function draftHasPrivateFrontmatter(content) {
+  if (typeof content !== 'string' || !content) return false;
+  const { meta, frontmatter } = parseFrontmatter(content);
+  return isPrivateMeta(meta) || fmSaysPrivate(frontmatter);
+}
+
 export async function buildAgentStatusBoard({ cfg, env = process.env, ctx, now = new Date() }) {
   const nowMs = now instanceof Date ? now.getTime() : Date.now();
   const today = new Date(nowMs).toISOString().slice(0, 10);
   const home = appHome(env);
-  const privateVaults = new Set((cfg.vaults || []).filter((v) => v?.private === true).map((v) => v.name));
+
+  // Match private vaults by resolved/realpath (and proposal vault_ref hash) OR case-insensitive name.
+  const privateVaultNamesLower = new Set();
+  const privateVaultPathsLower = new Set();
+  const privateVaultRefs = new Set();
+  const vaultPathByNameLower = new Map();
+  for (const v of cfg.vaults || []) {
+    const nameLower = String(v?.name || '').trim().toLocaleLowerCase();
+    const rawPath = typeof v?.path === 'string' && v.path.trim() ? v.path.trim() : '';
+    let resolvedLower = '';
+    if (rawPath) {
+      const rp = await realpath(rawPath).catch(() => path.resolve(rawPath));
+      resolvedLower = rp.toLocaleLowerCase();
+      if (nameLower) vaultPathByNameLower.set(nameLower, resolvedLower);
+    }
+    if (v?.private === true) {
+      if (nameLower) privateVaultNamesLower.add(nameLower);
+      if (resolvedLower) {
+        privateVaultPathsLower.add(resolvedLower);
+        privateVaultRefs.add(digest(resolvedLower));
+      }
+      if (rawPath) {
+        const absLower = path.resolve(rawPath).toLocaleLowerCase();
+        privateVaultPathsLower.add(absLower);
+        privateVaultRefs.add(digest(absLower));
+      }
+    }
+  }
+  const isPrivateVault = (vaultName, vaultRef = '') => {
+    if (vaultRef && privateVaultRefs.has(String(vaultRef))) return true;
+    const nameLower = String(vaultName || '').trim().toLocaleLowerCase();
+    if (!nameLower) return false;
+    if (privateVaultNamesLower.has(nameLower)) return true;
+    const resolvedLower = vaultPathByNameLower.get(nameLower);
+    return Boolean(resolvedLower && privateVaultPathsLower.has(resolvedLower));
+  };
 
   // 1. Recent activity (strictly strip retrieved_notes paths; keep only metadata)
   const rawActivity = await readActivity(env, 200).catch(() => []);
@@ -80,7 +126,41 @@ export async function buildAgentStatusBoard({ cfg, env = process.env, ctx, now =
     };
   });
 
-  // 2. Pending AI note proposals (private-vault proposals counted ONLY; zero titles/paths)
+  // 1b. Stdio / platform app connections (agent: null, platform set; names and counts only — no paths)
+  const appGroups = new Map();
+  for (const entry of activity) {
+    if (!entry || (entry.agent && String(entry.agent).trim())) continue;
+    const mode = String(entry.mode || '').trim().toLowerCase();
+    if (mode === 'health-check' || mode === 'agent-check') continue;
+    const platform = String(entry.platform || '').trim();
+    if (!platform || platform.toLowerCase() === 'unknown') continue;
+    const rawRole = String(entry.client_role || '').trim();
+    const clientRole = rawRole && rawRole.toLowerCase() !== 'unknown' ? rawRole : null;
+    const key = `${platform}\0${clientRole || ''}`;
+    let rec = appGroups.get(key);
+    if (!rec) {
+      rec = { platform, client_role: clientRole, lastSeenMs: 0, lastTool: '', calls24h: 0 };
+      appGroups.set(key, rec);
+    }
+    const t = toMs(entry.at || entry.timestamp);
+    if (t >= nowMs - ONE_DAY_MS) rec.calls24h++;
+    if (t >= rec.lastSeenMs) {
+      rec.lastSeenMs = t;
+      rec.lastTool = String(entry.tool || '');
+    }
+  }
+  const apps = [...appGroups.values()]
+    .sort((a, b) => (b.lastSeenMs - a.lastSeenMs) || a.platform.localeCompare(b.platform))
+    .map((rec) => ({
+      platform: rec.platform,
+      client_role: rec.client_role,
+      status: rec.lastSeenMs > 0 && nowMs - rec.lastSeenMs <= ONE_HOUR_MS ? 'active_recent' : 'idle',
+      last_seen_at: rec.lastSeenMs > 0 ? new Date(rec.lastSeenMs).toISOString() : null,
+      last_tool: rec.lastTool || null,
+      calls_24h: rec.calls24h,
+    }));
+
+  // 2. Pending AI note proposals (private-vault & private-frontmatter drafts counted ONLY; zero titles/paths)
   let pendingProposalsCount = 0;
   let privateProposalsCount = 0;
   const pendingProposals = [];
@@ -90,7 +170,7 @@ export async function buildAgentStatusBoard({ cfg, env = process.env, ctx, now =
     const items = Array.isArray(allPending) ? allPending : [];
     pendingProposalsCount = items.length;
     for (const item of items) {
-      if (privateVaults.has(item.vault)) {
+      if (isPrivateVault(item.vault, item.vault_ref) || draftHasPrivateFrontmatter(item.content)) {
         privateProposalsCount++;
       } else if (pendingProposals.length < 5) {
         const label = path.posix.basename(String(item.path || ''), '.md') || 'Untitled draft';
@@ -123,7 +203,7 @@ export async function buildAgentStatusBoard({ cfg, env = process.env, ctx, now =
         return true;
       });
       pendingHandoffsCount = unpicked.length;
-      if (privateVaults.has(handoffVault)) {
+      if (isPrivateVault(handoffVault)) {
         privateHandoffsCount = unpicked.length;
       } else {
         for (const item of unpicked.slice(0, 5)) {
@@ -147,7 +227,7 @@ export async function buildAgentStatusBoard({ cfg, env = process.env, ctx, now =
       const due = await listDecisionReviews(ctx, vaultName, { today, limit: 50 });
       const items = Array.isArray(due) ? due : [];
       dueDecisionsCount += items.length;
-      if (privateVaults.has(vaultName)) {
+      if (isPrivateVault(vaultName)) {
         privateDueDecisionsCount += items.length;
       } else {
         for (const d of items) {
@@ -175,6 +255,7 @@ export async function buildAgentStatusBoard({ cfg, env = process.env, ctx, now =
   return {
     generated_at: new Date(nowMs).toISOString(),
     agents,
+    apps,
     waiting: {
       total: totalWaiting,
       pending_proposals_count: pendingProposalsCount,
