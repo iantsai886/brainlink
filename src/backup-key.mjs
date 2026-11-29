@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { lstat, mkdir, readFile, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import path from 'node:path';
 import { createKeyVault, keyVaultHome } from './key-vault.mjs';
@@ -60,6 +60,8 @@ export async function readBackupKey(env = process.env, opts = {}) {
   }
 }
 
+const STALE_LOCK_MS = 60_000;
+
 async function withBackupKeyLock(vaultDir, fn) {
   const lockDir = path.join(vaultDir, 'keys');
   await mkdir(lockDir, { recursive: true });
@@ -72,6 +74,13 @@ async function withBackupKeyLock(vaultDir, fn) {
       break;
     } catch (error) {
       if (error.code !== 'EEXIST') throw error;
+      try {
+        const info = await stat(lockPath);
+        if (Date.now() - info.mtimeMs > STALE_LOCK_MS) {
+          await unlink(lockPath).catch(() => {});
+          continue;
+        }
+      } catch {}
       await delay(25);
     }
   }
@@ -122,9 +131,14 @@ export async function createOrReadBackupRecoveryKey(env = process.env, opts = {}
     // a newly created backup key and always return the winner.
     const winner = await readBackupKey(env, { ...opts, bypassCache: true });
     if (winner) return { key: winner.toString('base64url'), created: false };
+    const kv = createKeyVault(vaultDir, opts);
+    // If index.json already records a backup key but the OS backend returned not-found, refuse
+    // to silently generate a new key (which would orphan existing encrypted backups).
+    if ((await kv.list()).some((k) => k.name === 'backup')) {
+      throw new Error('Backup key is missing — restore it with your 43-character recovery key.');
+    }
     const key = randomBytes(KEY_BYTES);
     const recoveryText = key.toString('base64url');
-    const kv = createKeyVault(vaultDir, opts);
     await kv.set('backup', recoveryText, { label: 'Backup Recovery Key' });
     return { key: recoveryText, created: true };
   });

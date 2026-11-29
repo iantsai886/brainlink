@@ -377,6 +377,49 @@ test('backup key create-once: concurrent createOrReadBackupRecoveryKey calls ret
   await assert.rejects(() => createLinuxLibsecretBackend(home, { spawnFn: exitSpawn(2, '') }).get('backup'), /Linux keyring lookup failed/);
 });
 
+test('missing backup key in backend (while recorded in index.json) refuses to generate a new key, and stale backup.lock > 60s is cleared', async () => {
+  clearKeyVaultCache();
+  const root = await tmp('missing-and-stale');
+  const home1 = path.join(root, 'home1');
+  const env1 = { BRAINLINK_HOME: home1 };
+  const store1 = new Map();
+  let setCalls1 = 0;
+  const mock1 = {
+    id: 'mock-missing',
+    label: 'Mock Missing',
+    encrypted: true,
+    async get(name) { return store1.get(name) || ''; },
+    async set(name, val) { setCalls1++; store1.set(name, val); },
+    async del(name) { store1.delete(name); },
+  };
+  await createOrReadBackupRecoveryKey(env1, { backend: mock1 });
+  assert.equal(setCalls1, 1);
+
+  // Simulate OS keychain/DPAPI missing the secret while keys/index.json still has the 'backup' record
+  store1.delete('backup');
+  clearKeyVaultCache();
+  await assert.rejects(
+    () => createOrReadBackupRecoveryKey(env1, { backend: mock1 }),
+    /Backup key is missing — restore it with your 43-character recovery key\./,
+  );
+  assert.equal(setCalls1, 1, 'Must NOT silently generate a replacement backup key');
+
+  // Stale backup.lock (> 60s old) is automatically removed and key creation succeeds
+  const home2 = path.join(root, 'home2');
+  const env2 = { BRAINLINK_HOME: home2 };
+  const lockPath = path.join(home2, 'keys', 'backup.lock');
+  await mkdir(path.dirname(lockPath), { recursive: true });
+  await writeFile(lockPath, '99999\n', 'utf8');
+  const staleTime = new Date(Date.now() - 120_000);
+  await utimes(lockPath, staleTime, staleTime);
+
+  const mock2 = makeMockBackend();
+  const created = await createOrReadBackupRecoveryKey(env2, { backend: mock2 });
+  assert.equal(created.created, true);
+  assert.equal(created.key.length, 43);
+  assert.equal(existsSync(lockPath), false, 'Lock file should be removed after completion');
+});
+
 test('Windows DPAPI encrypts on disk (no plaintext in .dpapi) and fails closed with no plaintext fallback', { skip: process.platform !== 'win32' }, async () => {
   clearKeyVaultCache();
   const home = await tmp('win-dpapi');
