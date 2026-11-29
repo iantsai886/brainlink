@@ -1,0 +1,63 @@
+<section id="spend-panel" hidden>
+  <div class="row" style="justify-content:space-between;align-items:center">
+    <div>
+      <h2 style="margin:0">AI Spend &amp; Subscriptions</h2>
+      <p class="hint" style="margin:4px 0 0">Stored locally in BrainLink's app data folder — never in your vaults and never exposed to MCP. Totals are shown per currency with no FX conversion.</p>
+    </div>
+    <button type="button" class="link" id="spend-refresh">Refresh</button>
+  </div>
+
+  <div id="spend-summary" class="cards" style="margin:12px 0"></div>
+
+  <h3 style="margin:14px 0 6px;font-size:14px">Subscriptions</h3>
+  <table>
+    <thead>
+      <tr><th>Name</th><th>Provider</th><th>Cost</th><th>Billing</th><th>Next renewal</th><th>Status</th><th></th></tr>
+    </thead>
+    <tbody id="spend-subs-body"></tbody>
+  </table>
+
+  <form id="spend-sub-form" class="row" style="gap:8px;flex-wrap:wrap;margin:10px 0;align-items:flex-end">
+    <input type="text" id="spend-sub-name" placeholder="Name (e.g. Claude Max)" maxlength="100" required style="flex:1;min-width:140px">
+    <input type="text" id="spend-sub-provider" placeholder="Provider (e.g. Anthropic)" maxlength="80" style="width:130px">
+    <input type="number" id="spend-sub-amount" placeholder="Amount" min="0" step="0.01" required style="width:95px">
+    <select id="spend-sub-currency" style="width:85px"><option value="USD">USD</option></select>
+    <select id="spend-sub-period" style="width:105px">
+      <option value="monthly">Monthly</option>
+      <option value="annual">Annual</option>
+    </select>
+    <input type="number" id="spend-sub-day" placeholder="Day" min="1" max="31" value="1" style="width:68px" title="Billing day (1-31; clamped to last day of shorter months)">
+    <button type="submit">Add subscription</button>
+  </form>
+
+  <h3 style="margin:14px 0 6px;font-size:14px">API Usage &amp; One-off Spend</h3>
+  <table>
+    <thead>
+      <tr><th>Date</th><th>Provider</th><th>Model</th><th>Amount</th><th>Notes</th><th></th></tr>
+    </thead>
+    <tbody id="spend-usage-body"></tbody>
+  </table>
+
+  <form id="spend-usage-form" class="row" style="gap:8px;flex-wrap:wrap;margin:10px 0;align-items:flex-end">
+    <input type="date" id="spend-usage-date" required style="width:140px">
+    <input type="text" id="spend-usage-provider" placeholder="Provider (e.g. OpenAI)" maxlength="80" required style="width:130px">
+    <input type="text" id="spend-usage-model" placeholder="Model (optional)" maxlength="80" style="width:130px">
+    <input type="number" id="spend-usage-amount" placeholder="Amount" min="0" step="0.01" required style="width:95px">
+    <select id="spend-usage-currency" style="width:85px"><option value="USD">USD</option></select>
+    <input type="text" id="spend-usage-notes" placeholder="Notes (optional)" maxlength="300" style="flex:1;min-width:120px">
+    <button type="submit">Add usage</button>
+  </form>
+
+  <details style="margin-top:10px">
+    <summary class="hint" style="cursor:pointer">Import usage CSV (strict validation, up to 500 rows)</summary>
+    <div style="margin-top:8px">
+      <p class="hint" style="margin:0 0 6px">Required columns: <code>date,provider,amount</code>. Optional: <code>currency,model,tokens_in,tokens_out,notes</code> (currency defaults to USD).</p>
+      <textarea id="spend-csv-text" rows="4" placeholder="date,provider,amount,currency,model&#10;2026-11-29,OpenAI,4.25,USD,gpt-4.1" style="width:100%;font-family:monospace"></textarea>
+      <div class="row" style="margin-top:6px;gap:8px;align-items:center">
+        <button type="button" id="spend-csv-import">Import CSV</button>
+        <span id="spend-csv-status" class="hint"></span>
+      </div>
+    </div>
+  </details>
+  <p id="spend-error" class="hint" style="color:var(--danger,#c0392b);margin-top:8px" hidden></p>
+</section>

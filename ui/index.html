@@ -209,6 +209,7 @@ main #ready, main #ask-panel, main #brain-panel, main #sessions-panel, main #s-c
   <!-- brainlink-include:find/ask.html -->
 
   <!-- brainlink-include:home/agent-board.html -->
+  <!-- brainlink-include:home/spend.html -->
   <section class="big" id="ready" hidden>
     <h2 id="ready-title"></h2>
     <p class="hint" id="ready-sub"></p>
@@ -989,7 +990,7 @@ async function ensureLocale(saved) {
 // Five top-level destinations. Every section belongs to exactly one group; choosing a group
 // shows only its sections, so the page is no longer one long scroll. Groups apply only while
 // the main navigation is visible, so onboarding screens are never filtered.
-const NAV_GROUPS = {"home":["agent-board-panel","ready","handoffs-panel"],"find":["ask-panel","brain-panel"],"review":["proposal-review-panel","memory-review-panel","decision-reviews-panel","conflicts-panel","tidy-panel","sessions-panel","s-ingestion"],"access":["s-connect","s-mcp-profile","s-vault","s-agents","agents-panel","twin-profiles-panel","s-test"],"system":["s-backup","s-sync","s-background","s-brief","s-updates","s-reranker","s-keys","s-share","rsi-panel","help-panel"]};
+const NAV_GROUPS = {"home":["agent-board-panel","spend-panel","ready","handoffs-panel"],"find":["ask-panel","brain-panel"],"review":["proposal-review-panel","memory-review-panel","decision-reviews-panel","conflicts-panel","tidy-panel","sessions-panel","s-ingestion"],"access":["s-connect","s-mcp-profile","s-vault","s-agents","agents-panel","twin-profiles-panel","s-test"],"system":["s-backup","s-sync","s-background","s-brief","s-updates","s-reranker","s-keys","s-share","rsi-panel","help-panel"]};
 const ADVANCED_PANEL_IDS = ["handoffs-panel","brain-panel","s-agents","agents-panel","twin-profiles-panel","s-test",...NAV_GROUPS.review,...NAV_GROUPS.system];
 const navGroupOf = (id) => Object.keys(NAV_GROUPS).find((group) => NAV_GROUPS[group].includes(id)) || null;
 for (const [group, ids] of Object.entries(NAV_GROUPS)) for (const id of ids) $(id)?.setAttribute('data-nav-group', group);
@@ -2297,6 +2298,120 @@ async function loadAgentBoard() {
   }
 }
 if ($('agent-board-refresh')) $('agent-board-refresh').onclick = () => loadAgentBoard();
+function fmtMoney(amount, currency) {
+  return `${esc(currency || 'USD')} ${Number(amount || 0).toFixed(2)}`;
+}
+async function loadSpend() {
+  const sumEl = $('spend-summary');
+  const subsBody = $('spend-subs-body');
+  const usageBody = $('spend-usage-body');
+  const errEl = $('spend-error');
+  if (!sumEl || !subsBody || !usageBody) return;
+  if (errEl) { errEl.hidden = true; errEl.textContent = ''; }
+  try {
+    const d = await api('GET', '/api/spend');
+    const currencies = Array.isArray(d.currencies) && d.currencies.length ? d.currencies : ['USD'];
+    for (const selId of ['spend-sub-currency', 'spend-usage-currency']) {
+      const sel = $(selId);
+      if (sel && sel.options.length <= 1) {
+        sel.innerHTML = currencies.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('');
+      }
+    }
+    const totals = Object.values(d.summary?.totals_by_currency || {});
+    sumEl.innerHTML = totals.length
+      ? totals.map((t) => `<div class="card"><b>${esc(t.currency)}</b> <span class="muted">(${esc(d.summary.month)})</span><div style="margin-top:4px">Monthly equiv: <b>${fmtMoney(t.combined_monthly_equiv, t.currency)}</b></div><div class="muted" style="font-size:12px">Subscriptions: ${fmtMoney(t.subscriptions_monthly_equiv, t.currency)}/mo${t.annual_subscriptions_total > 0 ? ` (includes ${fmtMoney(t.annual_subscriptions_total, t.currency)}/yr annual = ${fmtMoney(t.annual_subscriptions_monthly_equiv, t.currency)}/mo equiv)` : ''} · API usage (${esc(d.summary.month)}): ${fmtMoney(t.usage_this_month, t.currency)}</div></div>`).join('')
+      : '<div class="card muted">No AI subscriptions or usage entries logged yet.</div>';
+
+    const subs = Array.isArray(d.subscriptions) ? d.subscriptions : [];
+    subsBody.innerHTML = subs.length
+      ? subs.map((s) => {
+          const costCell = s.billing_period === 'annual'
+            ? `${fmtMoney(s.annual_amount, s.currency)}/yr <span class="muted">(${fmtMoney(s.monthly_equivalent, s.currency)}/mo equiv)</span>`
+            : `${fmtMoney(s.amount, s.currency)}/mo`;
+          return `<tr><td><b>${esc(s.name)}</b></td><td>${esc(s.provider || '—')}</td><td>${costCell}</td><td>${esc(s.billing_period)} · day ${esc(String(s.billing_day))}</td><td class="mono">${esc(s.next_renewal_date || '—')}</td><td><button type="button" class="link" data-spend-toggle="${esc(s.id)}" data-spend-active="${s.active ? '1' : '0'}">${s.active ? 'Active' : 'Paused'}</button></td><td><button type="button" class="link" data-spend-sub-del="${esc(s.id)}">Remove</button></td></tr>`;
+        }).join('')
+      : '<tr><td colspan="7" class="muted">No subscriptions added yet.</td></tr>';
+
+    const usage = Array.isArray(d.usage_entries) ? d.usage_entries : [];
+    usageBody.innerHTML = usage.length
+      ? usage.slice(0, 50).map((u) => `<tr><td class="mono">${esc(u.date)}</td><td>${esc(u.provider)}</td><td class="mono">${esc(u.model || '—')}</td><td>${fmtMoney(u.amount, u.currency)}</td><td class="muted">${esc(u.notes || '—')}</td><td><button type="button" class="link" data-spend-usage-del="${esc(u.id)}">Remove</button></td></tr>`).join('')
+      : '<tr><td colspan="6" class="muted">No API usage entries logged yet.</td></tr>';
+
+    subsBody.querySelectorAll('[data-spend-toggle]').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api('POST', '/api/spend/subscriptions/update', { id: btn.dataset.spendToggle, active: btn.dataset.spendActive !== '1' });
+          await loadSpend();
+        } catch (e) { if (errEl) { errEl.textContent = e.message; errEl.hidden = false; } }
+      };
+    });
+    subsBody.querySelectorAll('[data-spend-sub-del]').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api('POST', '/api/spend/subscriptions/delete', { id: btn.dataset.spendSubDel });
+          await loadSpend();
+        } catch (e) { if (errEl) { errEl.textContent = e.message; errEl.hidden = false; } }
+      };
+    });
+    usageBody.querySelectorAll('[data-spend-usage-del]').forEach((btn) => {
+      btn.onclick = async () => {
+        try {
+          await api('POST', '/api/spend/usage/delete', { id: btn.dataset.spendUsageDel });
+          await loadSpend();
+        } catch (e) { if (errEl) { errEl.textContent = e.message; errEl.hidden = false; } }
+      };
+    });
+  } catch (err) {
+    if (errEl) { errEl.textContent = err.message; errEl.hidden = false; }
+  }
+}
+if ($('spend-refresh')) $('spend-refresh').onclick = () => loadSpend();
+if ($('spend-sub-form')) $('spend-sub-form').onsubmit = async (ev) => {
+  ev.preventDefault();
+  const errEl = $('spend-error');
+  if (errEl) errEl.hidden = true;
+  try {
+    await api('POST', '/api/spend/subscriptions', {
+      name: $('spend-sub-name').value,
+      provider: $('spend-sub-provider').value,
+      amount: $('spend-sub-amount').value,
+      currency: $('spend-sub-currency').value,
+      billing_period: $('spend-sub-period').value,
+      billing_day: Number($('spend-sub-day').value || 1),
+    });
+    $('spend-sub-form').reset();
+    await loadSpend();
+  } catch (e) { if (errEl) { errEl.textContent = e.message; errEl.hidden = false; } }
+};
+if ($('spend-usage-form')) $('spend-usage-form').onsubmit = async (ev) => {
+  ev.preventDefault();
+  const errEl = $('spend-error');
+  if (errEl) errEl.hidden = true;
+  try {
+    await api('POST', '/api/spend/usage', {
+      date: $('spend-usage-date').value,
+      provider: $('spend-usage-provider').value,
+      model: $('spend-usage-model').value,
+      amount: $('spend-usage-amount').value,
+      currency: $('spend-usage-currency').value,
+      notes: $('spend-usage-notes').value,
+    });
+    $('spend-usage-form').reset();
+    await loadSpend();
+  } catch (e) { if (errEl) { errEl.textContent = e.message; errEl.hidden = false; } }
+};
+if ($('spend-csv-import')) $('spend-csv-import').onclick = async () => {
+  const errEl = $('spend-error');
+  const stEl = $('spend-csv-status');
+  if (errEl) errEl.hidden = true;
+  if (stEl) stEl.textContent = '';
+  try {
+    const r = await api('POST', '/api/spend/import-csv', { csv: $('spend-csv-text').value });
+    $('spend-csv-text').value = '';
+    if (stEl) stEl.textContent = `Imported ${r.imported} row(s).`;
+    await loadSpend();
+  } catch (e) { if (errEl) { errEl.textContent = e.message; errEl.hidden = false; } }
+};
 async function loadKeys() {
   const pill = $('keys-backend-pill');
   const listEl = $('keys-list');
@@ -2812,11 +2927,14 @@ async function load() {
   if (hasVault && !onboardingSync) loadObservations().catch(e => { $('rsi-observe-status').textContent = e.message; });
   if (hasVault && !guidedFirstRun) {
     if ($('agent-board-panel')) $('agent-board-panel').hidden = false;
+    if ($('spend-panel')) $('spend-panel').hidden = false;
     refreshRagStatus().catch(() => {});
     loadKeys().catch(() => {});
     loadAgentBoard().catch(() => {});
-  } else if ($('agent-board-panel')) {
-    $('agent-board-panel').hidden = true;
+    loadSpend().catch(() => {});
+  } else {
+    if ($('agent-board-panel')) $('agent-board-panel').hidden = true;
+    if ($('spend-panel')) $('spend-panel').hidden = true;
   }
   if (guidedFirstRun) {
     for (const id of ['ready','brain-panel','memory-review-panel','proposal-review-panel','decision-reviews-panel','conflicts-panel','tidy-panel','twin-profiles-panel','ask-panel','sessions-panel','handoffs-panel','rsi-panel','sync-onboarding']) $(id).hidden = true;
