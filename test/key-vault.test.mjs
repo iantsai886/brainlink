@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdtemp, mkdir, writeFile, readFile, utimes } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, readFile, symlink, utimes } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
@@ -525,14 +525,38 @@ test('Setup /api/keys endpoints and brainlink doctor never expose raw secrets an
   }
 });
 
-test('keyVaultServiceName uses KEY_VAULT_SERVICE for default home and isolates custom BRAINLINK_HOME directories', () => {
+test('keyVaultServiceName uses KEY_VAULT_SERVICE for default home, isolates custom BRAINLINK_HOME directories, and canonicalizes symlinks', async () => {
   const defaultDarwinHome = keyVaultHome({}, 'darwin');
   assert.equal(keyVaultServiceName(defaultDarwinHome, 'darwin'), KEY_VAULT_SERVICE);
 
+  // Non-existent paths fall back to path.resolve and stay distinct
   const customA = keyVaultServiceName('/tmp/brainlink-isolated-a', 'darwin');
   const customB = keyVaultServiceName('/tmp/brainlink-isolated-b', 'darwin');
   assert.notEqual(customA, KEY_VAULT_SERVICE);
   assert.notEqual(customB, KEY_VAULT_SERVICE);
   assert.notEqual(customA, customB);
   assert.match(customA, /^ai\.brainlink\.keys-[a-f0-9]{12}$/);
+
+  // Real directory vs symlink to that directory MUST map to the exact same Keychain service
+  const root = await tmp('kv-symlink');
+  const realDir = path.join(root, 'real-home');
+  const linkDir = path.join(root, 'link-home');
+  await mkdir(realDir, { recursive: true });
+  let linked = false;
+  try {
+    await symlink(realDir, linkDir, 'junction');
+    linked = true;
+  } catch {
+    try {
+      await symlink(realDir, linkDir, 'dir');
+      linked = true;
+    } catch {}
+  }
+  if (linked) {
+    assert.equal(
+      keyVaultServiceName(realDir, 'darwin'),
+      keyVaultServiceName(linkDir, 'darwin'),
+      'Symlinked BRAINLINK_HOME must resolve to the same Keychain service as its real path',
+    );
+  }
 });
