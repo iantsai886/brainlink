@@ -1,0 +1,67 @@
+name: macOS Keychain Smoke & Test
+
+on:
+  push:
+    branches: ['main']
+    tags: ['v*']
+  pull_request:
+    branches: ['main']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-keychain-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-keychain-smoke:
+    name: macOS Keychain Smoke & Full Suite
+    runs-on: macos-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install locked dependencies
+        run: npm ci
+
+      - name: Verify single @napi-rs/canvas copy
+        run: npm ls @napi-rs/canvas
+
+      - name: Create temporary keychain, run macOS Keychain smoke test, and run full npm test
+        run: |
+          set -euo pipefail
+          KC="$RUNNER_TEMP/brainlink-smoke.keychain-db"
+          KC_PASS="brainlink-ci-$(uuidgen)"
+          TMP_HOME="$(mktemp -d "$RUNNER_TEMP/brainlink-home-XXXXXX")"
+
+          cleanup() {
+            security delete-keychain "$KC" 2>/dev/null || true
+            rm -rf "$TMP_HOME" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          security default-keychain -s "$KC"
+          security list-keychains -d user -s "$KC"
+
+          echo "=== Step 1-4: Real macOS Keychain smoke test ==="
+          BRAINLINK_HOME="$TMP_HOME" \
+          MACOS_TEST_KEYCHAIN="$KC" \
+          MACOS_TEST_KEYCHAIN_PASS="$KC_PASS" \
+            node scripts/smoke-macos-keychain.mjs
+
+          echo "=== Step 5: Full npm test on macOS ==="
+          BRAINLINK_HOME="$TMP_HOME" npm test
+          npm run test:ui
