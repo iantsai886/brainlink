@@ -9,7 +9,7 @@ test('Setup assembles destination panels without leaving include markers', async
   for (const id of [
     'ask-panel', 'brain-panel', 'memory-review-panel', 'proposal-review-panel',
     'decision-reviews-panel', 'conflicts-panel', 'tidy-panel', 'sessions-panel',
-    'agent-board-panel', 'handoffs-panel', 's-ingestion',
+    'agent-board-panel', 'spend-panel', 'handoffs-panel', 's-ingestion',
   ]) assert.match(html, new RegExp(`id=["']${id}["']`), `${id} is present in the assembled Setup page`);
 });
 
