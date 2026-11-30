@@ -16,7 +16,7 @@
 //   whenever keys/index.json mtime changes.
 
 import { readFile, writeFile, mkdir, rename, unlink, stat } from 'node:fs/promises';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { spawn } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
@@ -156,10 +156,19 @@ export function createWindowsDpapiBackend(homeDir, spawnFn = spawn) {
   };
 }
 
+function canonicalHomePath(p) {
+  const abs = path.resolve(p);
+  try {
+    return realpathSync.native(abs);
+  } catch {
+    return abs;
+  }
+}
+
 export function keyVaultServiceName(homeDir, os = process.platform) {
   if (!homeDir) return KEY_VAULT_SERVICE;
-  const defaultHome = path.resolve(keyVaultHome({}, os));
-  const resolved = path.resolve(homeDir);
+  const defaultHome = canonicalHomePath(keyVaultHome({}, os));
+  const resolved = canonicalHomePath(homeDir);
   if (resolved === defaultHome) return KEY_VAULT_SERVICE;
   const tag = createHash('sha256').update(resolved).digest('hex').slice(0, 12);
   return `${KEY_VAULT_SERVICE}-${tag}`;
