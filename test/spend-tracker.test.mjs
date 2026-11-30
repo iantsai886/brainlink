@@ -134,7 +134,7 @@ test('configured timezone (e.g. Asia/Taipei) governs "this month" and renewal "t
 });
 
 test('per-entry currency (default USD), totals strictly per currency with no FX, monthly & annual periods, and zero-decimal formatting', async () => {
-  // Zero-decimal currencies display without decimals
+  // Zero-decimal currencies display without decimals and reject fractional amounts at entry
   assert.equal(formatSpendAmount(1500, 'JPY'), 'JPY 1500');
   assert.equal(formatSpendAmount(29000, 'KRW'), 'KRW 29000');
   assert.equal(formatSpendAmount(500000, 'VND'), 'VND 500000');
@@ -144,6 +144,13 @@ test('per-entry currency (default USD), totals strictly per currency with no FX,
   const root = await tmp('currencies');
   const env = { BRAINLINK_HOME: path.join(root, 'home') };
   const now = new Date('2026-11-15T12:00:00Z');
+
+  for (const ccy of ['JPY', 'KRW', 'VND']) {
+    await assert.rejects(
+      () => addSubscription({ name: `Frac ${ccy}`, amount: 100.5, currency: ccy }, { env, now }),
+      new RegExp(`${ccy} amount must be a whole number`, 'i'),
+    );
+  }
 
   // Default currency -> USD, monthly
   const claude = await addSubscription(
