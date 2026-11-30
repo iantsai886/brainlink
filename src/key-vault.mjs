@@ -18,7 +18,7 @@
 import { readFile, writeFile, mkdir, rename, unlink, stat } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { spawn } from 'node:child_process';
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { appHome } from './app-home.mjs';
@@ -156,13 +156,23 @@ export function createWindowsDpapiBackend(homeDir, spawnFn = spawn) {
   };
 }
 
-export function createMacKeychainBackend(spawnFn = spawn) {
+export function keyVaultServiceName(homeDir, os = process.platform) {
+  if (!homeDir) return KEY_VAULT_SERVICE;
+  const defaultHome = path.resolve(appHome({}, os));
+  const resolved = path.resolve(homeDir);
+  if (resolved === defaultHome) return KEY_VAULT_SERVICE;
+  const tag = createHash('sha256').update(resolved).digest('hex').slice(0, 12);
+  return `${KEY_VAULT_SERVICE}-${tag}`;
+}
+
+export function createMacKeychainBackend(spawnFn = spawn, { service = KEY_VAULT_SERVICE } = {}) {
   return {
     id: 'macos-keychain',
     label: 'macOS Keychain',
     encrypted: true,
+    service,
     async get(name) {
-      const r = await runWithStdin(spawnFn, 'security', ['find-generic-password', '-s', KEY_VAULT_SERVICE, '-a', name, '-w']);
+      const r = await runWithStdin(spawnFn, 'security', ['find-generic-password', '-s', service, '-a', name, '-w']);
       if (r.ok) return r.stdout.replace(/\r?\n$/, '');
       // Exit code 44 is errSecItemNotFound on macOS `security`. Any other failure (locked
       // keychain, timeout, spawn error) MUST throw rather than masquerading as "no key".
@@ -174,23 +184,24 @@ export function createMacKeychainBackend(spawnFn = spawn) {
       const escaped = secret.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
       // Pass secret via `security -i` stdin so it never appears in argv or process lists (`ps`).
       // Never include helper stderr in errors because `security -i` may echo the command line.
-      const cmd = `add-generic-password -U -s "${KEY_VAULT_SERVICE}" -a "${name}" -w "${escaped}"\n`;
+      const cmd = `add-generic-password -U -s "${service}" -a "${name}" -w "${escaped}"\n`;
       const r = await runWithStdin(spawnFn, 'security', ['-i'], cmd);
       if (!r.ok) throw new Error('macOS Keychain store failed.');
     },
     async del(name) {
-      await runWithStdin(spawnFn, 'security', ['delete-generic-password', '-s', KEY_VAULT_SERVICE, '-a', name]);
+      await runWithStdin(spawnFn, 'security', ['delete-generic-password', '-s', service, '-a', name]);
     },
   };
 }
 
-export function createLinuxLibsecretBackend(homeDir, { allowFileFallback = false, spawnFn = spawn } = {}) {
+export function createLinuxLibsecretBackend(homeDir, { allowFileFallback = false, spawnFn = spawn, service = keyVaultServiceName(homeDir, 'linux') } = {}) {
   return {
     id: 'linux-libsecret',
     label: 'Linux Keyring (libsecret)',
     encrypted: true,
+    service,
     async get(name) {
-      const r = await runWithStdin(spawnFn, 'secret-tool', ['lookup', 'service', KEY_VAULT_SERVICE, 'account', name]);
+      const r = await runWithStdin(spawnFn, 'secret-tool', ['lookup', 'service', service, 'account', name]);
       if (r.ok) return r.stdout.replace(/\r?\n$/, '');
       // secret-tool exits 1 with empty stderr when no matching secret exists.
       const notFound = r.code === 1 && !r.stderr.trim();
@@ -204,7 +215,7 @@ export function createLinuxLibsecretBackend(homeDir, { allowFileFallback = false
       throw new Error('Linux keyring lookup failed.');
     },
     async set(name, secret) {
-      const r = await runWithStdin(spawnFn, 'secret-tool', ['store', '--label', `BrainLink (${name})`, 'service', KEY_VAULT_SERVICE, 'account', name], secret);
+      const r = await runWithStdin(spawnFn, 'secret-tool', ['store', '--label', `BrainLink (${name})`, 'service', service, 'account', name], secret);
       if (r.ok) {
         try { await unlink(file0600Path(homeDir, name)); } catch {}
         return;
@@ -216,7 +227,7 @@ export function createLinuxLibsecretBackend(homeDir, { allowFileFallback = false
       throw new Error('Linux keyring store failed.');
     },
     async del(name) {
-      await runWithStdin(spawnFn, 'secret-tool', ['clear', 'service', KEY_VAULT_SERVICE, 'account', name]);
+      await runWithStdin(spawnFn, 'secret-tool', ['clear', 'service', service, 'account', name]);
       try { await unlink(file0600Path(homeDir, name)); } catch {}
     },
   };
@@ -227,8 +238,8 @@ export function createLinuxLibsecretBackend(homeDir, { allowFileFallback = false
 // `powershell.exe`.
 export function defaultKeyBackend(homeDir, { backendOs = process.platform, allowLinuxFileFallback = true, spawnFn = spawn } = {}) {
   if (backendOs === 'win32') return createWindowsDpapiBackend(homeDir, spawnFn);
-  if (backendOs === 'darwin') return createMacKeychainBackend(spawnFn);
-  return createLinuxLibsecretBackend(homeDir, { allowFileFallback: allowLinuxFileFallback, spawnFn });
+  if (backendOs === 'darwin') return createMacKeychainBackend(spawnFn, { service: keyVaultServiceName(homeDir, 'darwin') });
+  return createLinuxLibsecretBackend(homeDir, { allowFileFallback: allowLinuxFileFallback, spawnFn, service: keyVaultServiceName(homeDir, 'linux') });
 }
 
 export function createKeyVault(homeDir, opts = {}) {

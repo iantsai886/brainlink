@@ -25,12 +25,12 @@ jobs:
   test:
     name: Node ${{ matrix.node }} / ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest]
-        node: [22]
+        os: [ubuntu-latest, windows-latest, macos-latest]
+        node: [24]
 
     steps:
       - name: Check out repository
@@ -45,11 +45,49 @@ jobs:
       - name: Install locked dependencies
         run: npm ci
 
-      - name: Run core and UI suites
-        run: npm run test:all
+      - name: Verify single @napi-rs/canvas copy
+        run: npm ls @napi-rs/canvas
 
-      - name: Run encrypted multi-scope backup and restore smoke
-        run: npm run smoke:backup-recovery
+      - name: Run core, UI, and backup recovery suites (Linux / Windows)
+        if: runner.os != 'macOS'
+        run: |
+          npm test
+          npm run test:ui
+          npm run smoke:backup-recovery
+
+      - name: Run macOS Keychain release gate and full test suites
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          REAL_TMP="$(cd "$RUNNER_TEMP" && pwd -P)"
+          export TMPDIR="$REAL_TMP"
+          KC="$REAL_TMP/brainlink-smoke.keychain-db"
+          KC_PASS="brainlink-ci-$(uuidgen)"
+          TMP_HOME="$(mktemp -d "$REAL_TMP/brainlink-home-XXXXXX")"
+
+          cleanup() {
+            security delete-keychain "$KC" 2>/dev/null || true
+            rm -rf "$TMP_HOME" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+
+          security create-keychain -p "$KC_PASS" "$KC"
+          security set-keychain-settings -lut 3600 "$KC"
+          security unlock-keychain -p "$KC_PASS" "$KC"
+          security default-keychain -s "$KC"
+          security list-keychains -d user -s "$KC"
+
+          echo "=== macOS Keychain release gate smoke ==="
+          BRAINLINK_HOME="$TMP_HOME" \
+          MACOS_TEST_KEYCHAIN="$KC" \
+          MACOS_TEST_KEYCHAIN_PASS="$KC_PASS" \
+            node scripts/smoke-macos-keychain.mjs
+
+          echo "=== Full npm test + test:ui + backup smoke on macOS ==="
+          BRAINLINK_HOME="$TMP_HOME" npm test
+          npm run test:ui
+          npm run smoke:backup-recovery
 
   windows-package:
     name: Build unsigned Windows installer

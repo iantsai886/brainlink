@@ -10,7 +10,7 @@ import { existsSync } from 'node:fs';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createKeyVault, createMacKeychainBackend, keyVaultHome } from '../src/key-vault.mjs';
+import { createKeyVault, createMacKeychainBackend, keyVaultHome, keyVaultServiceName } from '../src/key-vault.mjs';
 import { backupKeyFilePath, createOrReadBackupRecoveryKey } from '../src/backup-key.mjs';
 import { backupOnce, verifyBackup, restoreBackupToEmpty } from '../src/backup.mjs';
 import { normalize, saveConfig } from '../src/config.mjs';
@@ -68,8 +68,10 @@ try {
   await mkdir(userHome, { recursive: true });
   await saveConfig(normalize({ vaults: [] }), path.join(home, 'config.json'));
 
-  const auditedBackend = createMacKeychainBackend(psAuditingSpawn);
-  const kv = createKeyVault(keyVaultHome(env, 'darwin'), { os: 'darwin', backend: auditedBackend });
+  const vaultHome = keyVaultHome(env, 'darwin');
+  const service = keyVaultServiceName(vaultHome, 'darwin');
+  const auditedBackend = createMacKeychainBackend(psAuditingSpawn, { service });
+  const kv = createKeyVault(vaultHome, { os: 'darwin', backend: auditedBackend });
 
   // Clean up any pre-existing test items in the temp keychain
   await kv.remove('embed').catch(() => {});
@@ -225,7 +227,8 @@ try {
   }
 } finally {
   try {
-    const cleanupBackend = createMacKeychainBackend();
+    const cleanupService = keyVaultServiceName(keyVaultHome(env, 'darwin'), 'darwin');
+    const cleanupBackend = createMacKeychainBackend(spawn, { service: cleanupService });
     await cleanupBackend.del('embed').catch(() => {});
     await cleanupBackend.del('reranker').catch(() => {});
     await cleanupBackend.del('backup').catch(() => {});
