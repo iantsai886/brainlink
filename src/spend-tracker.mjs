@@ -176,7 +176,7 @@ export function validateCurrency(raw, { defaultToUsd = true } = {}) {
   return code;
 }
 
-export function validateAmount(raw, label = 'Amount') {
+export function validateAmount(raw, label = 'Amount', currency = DEFAULT_CURRENCY) {
   if (raw === undefined || raw === null || raw === '') {
     throw new Error(`${label} is required.`);
   }
@@ -188,7 +188,12 @@ export function validateAmount(raw, label = 'Amount') {
   if (!Number.isFinite(num) || Number.isNaN(num) || num < 0) {
     throw new Error(`${label} must be a non-negative finite number.`);
   }
-  return round2(num);
+  const rounded = round2(num);
+  const ccy = String(currency || DEFAULT_CURRENCY).trim().toUpperCase();
+  if (ZERO_DECIMAL_SET.has(ccy) && !Number.isInteger(num)) {
+    throw new Error(`${ccy} ${label.toLowerCase()} must be a whole number (no decimals).`);
+  }
+  return rounded;
 }
 
 export function validateBillingPeriod(raw, { defaultToMonthly = true } = {}) {
@@ -376,8 +381,8 @@ export async function addSubscription(input, { env = process.env, now = new Date
   const name = cleanText(input?.name, 100);
   if (!name) throw new Error('Subscription name is required.');
   const provider = cleanText(input?.provider || name, 80);
-  const amount = validateAmount(input?.amount, 'Amount');
   const currency = validateCurrency(input?.currency);
+  const amount = validateAmount(input?.amount, 'Amount', currency);
   const billing_period = validateBillingPeriod(input?.billing_period);
   const billing_day = validateBillingDay(input?.billing_day);
   const billing_month = billing_period === 'annual'
@@ -429,8 +434,11 @@ export async function updateSubscription(id, patch, { env = process.env, now = n
       next.name = name;
     }
     if (patch?.provider !== undefined) next.provider = cleanText(patch.provider, 80);
-    if (patch?.amount !== undefined) next.amount = validateAmount(patch.amount, 'Amount');
     if (patch?.currency !== undefined) next.currency = validateCurrency(patch.currency);
+    if (patch?.amount !== undefined) next.amount = validateAmount(patch.amount, 'Amount', next.currency);
+    else if (patch?.currency !== undefined && ZERO_DECIMAL_SET.has(next.currency) && !Number.isInteger(next.amount)) {
+      throw new Error(`${next.currency} amount must be a whole number (no decimals).`);
+    }
     if (patch?.billing_period !== undefined) next.billing_period = validateBillingPeriod(patch.billing_period);
     if (patch?.billing_day !== undefined) next.billing_day = validateBillingDay(patch.billing_day);
     if (patch?.billing_month !== undefined) {
@@ -469,8 +477,8 @@ export async function addUsageEntry(input, { env = process.env, now = new Date()
   const provider = cleanText(input?.provider, 80);
   if (!provider) throw new Error('Provider is required.');
   const model = cleanText(input?.model, 80);
-  const amount = validateAmount(input?.amount, 'Amount');
   const currency = validateCurrency(input?.currency);
+  const amount = validateAmount(input?.amount, 'Amount', currency);
   const tokens_in = validateOptionalInt(input?.tokens_in, 'tokens_in');
   const tokens_out = validateOptionalInt(input?.tokens_out, 'tokens_out');
   const notes = cleanText(input?.notes, 300);
@@ -592,8 +600,8 @@ export async function importUsageCsv(csvText, { env = process.env, now = new Dat
       const date = validateIsoDate(r[iDate]);
       const provider = cleanText(r[iProvider], 80);
       if (!provider) throw new Error('Provider is required.');
-      const amount = validateAmount(r[iAmount], 'Amount');
       const currency = iCurrency >= 0 ? validateCurrency(r[iCurrency]) : DEFAULT_CURRENCY;
+      const amount = validateAmount(r[iAmount], 'Amount', currency);
       const model = iModel >= 0 ? cleanText(r[iModel], 80) : '';
       const tokens_in = iTokensIn >= 0 ? validateOptionalInt(r[iTokensIn], 'tokens_in') : null;
       const tokens_out = iTokensOut >= 0 ? validateOptionalInt(r[iTokensOut], 'tokens_out') : null;
