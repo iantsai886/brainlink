@@ -8,7 +8,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import {
   KEY_SLOTS,
+  KEY_VAULT_SERVICE,
   keyVaultHome,
+  keyVaultServiceName,
   createKeyVault,
   clearKeyVaultCache,
   normalizeKeyName,
@@ -521,4 +523,16 @@ test('Setup /api/keys endpoints and brainlink doctor never expose raw secrets an
   } finally {
     setup.server.close();
   }
+});
+
+test('keyVaultServiceName uses KEY_VAULT_SERVICE for default home and isolates custom BRAINLINK_HOME directories', () => {
+  const defaultDarwinHome = keyVaultHome({}, 'darwin');
+  assert.equal(keyVaultServiceName(defaultDarwinHome, 'darwin'), KEY_VAULT_SERVICE);
+
+  const customA = keyVaultServiceName('/tmp/brainlink-isolated-a', 'darwin');
+  const customB = keyVaultServiceName('/tmp/brainlink-isolated-b', 'darwin');
+  assert.notEqual(customA, KEY_VAULT_SERVICE);
+  assert.notEqual(customB, KEY_VAULT_SERVICE);
+  assert.notEqual(customA, customB);
+  assert.match(customA, /^ai\.brainlink\.keys-[a-f0-9]{12}$/);
 });
