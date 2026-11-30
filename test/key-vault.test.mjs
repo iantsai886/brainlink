@@ -525,7 +525,7 @@ test('Setup /api/keys endpoints and brainlink doctor never expose raw secrets an
   }
 });
 
-test('keyVaultServiceName uses "BrainLink" for default home and isolates custom BRAINLINK_HOME directories', () => {
+test('keyVaultServiceName uses KEY_VAULT_SERVICE for default home and isolates custom BRAINLINK_HOME directories', () => {
   const defaultDarwinHome = keyVaultHome({}, 'darwin');
   assert.equal(keyVaultServiceName(defaultDarwinHome, 'darwin'), KEY_VAULT_SERVICE);
 
@@ -534,5 +534,5 @@ test('keyVaultServiceName uses "BrainLink" for default home and isolates custom 
   assert.notEqual(customA, KEY_VAULT_SERVICE);
   assert.notEqual(customB, KEY_VAULT_SERVICE);
   assert.notEqual(customA, customB);
-  assert.match(customA, /^BrainLink-[a-f0-9]{12}$/);
+  assert.match(customA, /^ai\.brainlink\.keys-[a-f0-9]{12}$/);
 });

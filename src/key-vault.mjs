@@ -158,7 +158,7 @@ export function createWindowsDpapiBackend(homeDir, spawnFn = spawn) {
 
 export function keyVaultServiceName(homeDir, os = process.platform) {
   if (!homeDir) return KEY_VAULT_SERVICE;
-  const defaultHome = path.resolve(appHome({}, os));
+  const defaultHome = path.resolve(keyVaultHome({}, os));
   const resolved = path.resolve(homeDir);
   if (resolved === defaultHome) return KEY_VAULT_SERVICE;
   const tag = createHash('sha256').update(resolved).digest('hex').slice(0, 12);
