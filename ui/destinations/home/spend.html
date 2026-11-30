@@ -26,6 +26,13 @@
       <option value="monthly">Monthly</option>
       <option value="annual">Annual</option>
     </select>
+    <select id="spend-sub-month" style="width:95px" hidden title="Renewal month (required for annual plans)">
+      <option value="">Month…</option>
+      <option value="1">Jan</option><option value="2">Feb</option><option value="3">Mar</option>
+      <option value="4">Apr</option><option value="5">May</option><option value="6">Jun</option>
+      <option value="7">Jul</option><option value="8">Aug</option><option value="9">Sep</option>
+      <option value="10">Oct</option><option value="11">Nov</option><option value="12">Dec</option>
+    </select>
     <input type="number" id="spend-sub-day" placeholder="Day" min="1" max="31" value="1" style="width:68px" title="Billing day (1-31; clamped to last day of shorter months)">
     <button type="submit">Add subscription</button>
   </form>

@@ -2682,7 +2682,7 @@ export async function startSetup(opts = {}) {
     ...createFindRoutes({ file, env, os, openUrl: opts.openUrl || null, ollamaRunner: opts.ollamaRunner || null, normalize, loadConfig, saveConfig, localContext, searchWithVerdict, createReplayMisses, semanticStatus, plainText, readNote, loadVault, resolveNoteWikilinks }),
     ...createKeyRoutes({ env, os, keyVaultBackend: opts.keyVaultBackend || null }),
     ...createAgentBoardRoutes({ file, env, normalize, loadConfig, localContext }),
-    ...createSpendRoutes({ env }),
+    ...createSpendRoutes({ env, file, loadConfig, normalize }),
   };
 
   const server = createServer(async (req, res) => {
